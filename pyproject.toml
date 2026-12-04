@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gts"
+version = "0.1"
+description = "SOG Topographical Survey conversion scaffold"
+requires-python = ">=3.11"
+dependencies = ["PySide6>=6.12,<7"]
+
+[project.scripts]
+gts-map = "gts.ui.map_demo:main"
+

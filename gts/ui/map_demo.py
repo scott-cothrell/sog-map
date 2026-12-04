@@ -1,0 +1,646 @@
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any, Iterable
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QApplication,
+    QGraphicsItem,
+    QGraphicsPathItem,
+    QGraphicsScene,
+    QGraphicsView,
+    QMainWindow,
+    QMessageBox,
+    QStackedWidget,
+    QStatusBar,
+    QToolBar,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QLineEdit,
+    QLabel,
+    QToolButton,
+    QVBoxLayout,
+)
+
+from gts.persistence.bridge_wiki import load_bridge_file
+from gts.persistence.pbuf import decode_dynamic_store, resolve_default_dynamic_store_path
+
+PROGRAM_NAME = "SOG - Son of Garpa"
+PROGRAM_VERSION = "0.1"
+
+
+@dataclass(frozen=True, slots=True)
+class MapSystem:
+    id: int
+    name: str
+    region_id: int
+    constellation_id: int
+    security: float | None
+    x: float
+    y: float
+    z: float
+    has_station: bool = False
+
+
+def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
+    with path.open("r", encoding="utf-8") as source:
+        for line in source:
+            if line.strip():
+                yield json.loads(line)
+
+
+def load_universe(sde_dir: Path, center_name: str = "Jita", focus_jumps: int = 2):
+    """Load compact coordinates and gate connections for the full SDE universe."""
+
+    station_systems: set[int] = set()
+    station_path = sde_dir / "npcStations.jsonl"
+    if station_path.exists():
+        for row in _iter_jsonl(station_path):
+            system_id = row.get("solarSystemID", row.get("systemID"))
+            if isinstance(system_id, int):
+                station_systems.add(system_id)
+
+    systems: dict[int, MapSystem] = {}
+    names: dict[str, int] = {}
+    for row in _iter_jsonl(sde_dir / "mapSolarSystems.jsonl"):
+        key = row.get("_key", row.get("id"))
+        position = row.get("position2D") or row.get("position")
+        name = row.get("name", "")
+        if isinstance(name, dict):
+            name = name.get("en", next(iter(name.values()), ""))
+        if not isinstance(key, int) or not isinstance(position, dict):
+            continue
+        x, y = position.get("x"), position.get("y")
+        z = position.get("z", 0.0)
+        if not all(isinstance(value, (int, float)) for value in (x, y, z)):
+            continue
+        security = row.get("securityStatus")
+        system = MapSystem(
+            id=key,
+            name=str(name),
+            region_id=int(row.get("regionID", 0)),
+            constellation_id=int(row.get("constellationID", 0)),
+            security=float(security) if isinstance(security, (int, float)) else None,
+            x=float(x),
+            y=float(y),
+            z=float(z),
+            has_station=key in station_systems,
+        )
+        systems[key] = system
+        names[system.name.casefold()] = key
+
+    center_id = names.get(center_name.casefold())
+    if center_id is None:
+        raise ValueError(f"System '{center_name}' was not found in {sde_dir}")
+
+    adjacency: dict[int, set[int]] = {}
+    edges: set[tuple[int, int, str]] = set()
+    for row in _iter_jsonl(sde_dir / "mapStargates.jsonl"):
+        source = row.get("solarSystemID", row.get("systemID"))
+        destination = (row.get("destination") or {}).get("solarSystemID", row.get("destinationSystemID"))
+        if not isinstance(source, int) or not isinstance(destination, int) or source not in systems or destination not in systems:
+            continue
+        a, b = systems[source], systems[destination]
+        kind = "region" if a.region_id != b.region_id else "constellation" if a.constellation_id != b.constellation_id else "local"
+        edges.add((min(source, destination), max(source, destination), kind))
+        adjacency.setdefault(source, set()).add(destination)
+        adjacency.setdefault(destination, set()).add(source)
+
+    distances = {center_id: 0}
+    queue = deque([center_id])
+    while queue:
+        system_id = queue.popleft()
+        for neighbor_id in adjacency.get(system_id, ()):
+            if neighbor_id not in distances:
+                distances[neighbor_id] = distances[system_id] + 1
+                queue.append(neighbor_id)
+    focus_ids = {system_id for system_id, distance in distances.items() if distance <= focus_jumps}
+    return systems, edges, center_id, distances, focus_ids
+
+
+def _security_color(security: float | None) -> QColor:
+    # SOG's security scheme uses rounded tenths, with cyan/green high sec,
+    # yellow/orange low sec, and dark blue null sec.
+    palette = (
+        "#00163d", "#d14600", "#d15900", "#d16e00", "#d19b00",
+        "#dcc800", "#88d71a", "#37d237", "#32e6b4", "#32e6e6", "#32ffff",
+    )
+    index = max(0, min(10, round(max(security or 0.0, 0.0) * 10)))
+    if index == 0:
+        return QColor("#f0f0f0")
+    return QColor(palette[index])
+
+
+class SystemItem(QGraphicsItem):
+    MARKER_RADIUS = 4.2
+
+    def __init__(self, system: MapSystem, position: QPointF, hops: int | None, is_center: bool):
+        super().__init__()
+        self.system = system
+        self.hops = hops
+        self.is_center = is_center
+        self.setPos(position)
+        self.setZValue(3)
+        hop_text = f"\nGate jumps from Jita: {hops}" if hops is not None else ""
+        security_text = f"{system.security:.2f}" if system.security is not None else "Unknown"
+        self.setToolTip(f"{system.name}\nSecurity: {security_text}{hop_text}")
+        self._label_side = (system.id % 8)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-65, -27, 145, 53)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        del option, widget
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        zoom = painter.worldTransform().m11()
+        security_color = _security_color(self.system.security)
+
+        # SOG draws a broad, faint system circle behind a compact marker.
+        painter.setPen(QPen(QColor(170, 183, 204, 38), 1.0))
+        painter.setBrush(QBrush(QColor(88, 111, 143, 28)))
+        painter.drawEllipse(QPointF(0, 0), 13.0, 13.0)
+
+        marker_pen = QPen(security_color, 1.4 if self.is_center else 1.0)
+        if self.is_center:
+            marker_pen.setColor(QColor("#f4ea41"))
+            marker_pen.setWidthF(2.0)
+        painter.setPen(marker_pen)
+        if self.system.has_station:
+            painter.setBrush(QBrush(security_color))
+            side = self.MARKER_RADIUS * 1.5
+            painter.drawRect(QRectF(-side, -side, side * 2, side * 2))
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(0, 0), self.MARKER_RADIUS, self.MARKER_RADIUS)
+        painter.setPen(QPen(QColor("#f4f6fa"), 1.2))
+        painter.drawPoint(QPointF(0, 0))
+
+        if zoom < 0.35:
+            return
+        # Wormhole space is dense: stage system labels by zoom so its overview
+        # remains a readable spatial map rather than a wall of text.
+        if self.system.name.startswith("J") and len(self.system.name) == 7 and self.system.name[1:].isdigit() and zoom < 0.35:
+            return
+        name_font = QFont("Segoe UI", 8, QFont.Weight.DemiBold if self.is_center else QFont.Weight.Normal)
+        detail_font = QFont("Segoe UI", 7)
+        painter.setFont(name_font)
+        metrics = painter.fontMetrics()
+        name_width = metrics.horizontalAdvance(self.system.name)
+        painter.setFont(detail_font)
+        detail = f"{self.system.security:.1f}" if self.system.security is not None else "?"
+        detail_width = painter.fontMetrics().horizontalAdvance(detail)
+
+        label_width = max(name_width, detail_width)
+        label_x = -label_width / 2
+        label_y = self.MARKER_RADIUS + 14
+
+        name_rect = QRectF(label_x, label_y - 9, label_width, 11)
+        painter.setFont(name_font)
+        painter.setPen(QColor("#e4e8ee"))
+        painter.drawText(name_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, self.system.name)
+        detail_color = QColor("#df4145") if (self.system.security or 0.0) <= 0.0 else security_color
+        detail_rect = QRectF(label_x, label_y + 2, label_width, 10)
+        painter.setFont(detail_font)
+        painter.setPen(detail_color)
+        painter.drawText(detail_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, detail)
+
+
+class CurvedLink(QGraphicsPathItem):
+    def __init__(self, start: QPointF, end: QPointF, color: QColor):
+        path = QPainterPath(start)
+        delta = end - start
+        normal = QPointF(-delta.y(), delta.x())
+        length = max((delta.x() ** 2 + delta.y() ** 2) ** 0.5, 1.0)
+        normal *= min(0.18, 20.0 / length)
+        path.cubicTo(start + delta * 0.33 + normal, start + delta * 0.67 + normal, end)
+        super().__init__(path)
+        pen = QPen(color, 1.8, Qt.PenStyle.DashLine)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        self.setPen(pen)
+        self.setZValue(1)
+
+
+def _watermark_style(zoom: float, base_font_size: int) -> tuple[float, int]:
+    """Return scene font size and opacity using SOG's zoom curve."""
+    scale = max(0.05, abs(zoom))
+    screen_font_size = base_font_size if scale >= 0.9 else base_font_size * (scale + 0.08)
+    scene_font_size = screen_font_size / scale
+    alpha = min(255, 72 + int(max(0.0, 0.5 - scale) * 400))
+    return scene_font_size, alpha
+
+
+class RegionWatermarkItem(QGraphicsItem):
+    """Region name drawn with SOG-like zoom-scaled size and opacity."""
+
+    def __init__(self, name: str, position: QPointF, base_font_size: int):
+        super().__init__()
+        self.name = name
+        self.base_font_size = base_font_size
+        self.setPos(position)
+        self.setZValue(-1)
+
+        max_font = QFont("Segoe UI")
+        max_font.setPointSize(round(base_font_size * 2.6))
+        max_font.setBold(True)
+        metrics = QFontMetricsF(max_font)
+        width = metrics.horizontalAdvance(name) + 12
+        height = metrics.height() + 12
+        self._bounds = QRectF(-width / 2, -height / 2, width, height)
+
+    def boundingRect(self) -> QRectF:
+        return self._bounds
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        del option, widget
+        scene_font_size, alpha = _watermark_style(painter.worldTransform().m11(), self.base_font_size)
+        font = QFont("Segoe UI")
+        font.setBold(True)
+        font.setPointSizeF(scene_font_size)
+        painter.setFont(font)
+
+        painter.setPen(QColor(20, 73, 61, alpha))
+        painter.drawText(self._bounds, Qt.AlignmentFlag.AlignCenter, self.name)
+
+
+class MapView(QGraphicsView):
+    def __init__(self, scene: QGraphicsScene, home_rect: QRectF, universe_rect: QRectF):
+        super().__init__(scene)
+        self.home_rect = home_rect
+        self.universe_rect = universe_rect
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setBackgroundBrush(QColor("#02080b"))
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+    def wheelEvent(self, event) -> None:
+        factor = 1.2 if event.angleDelta().y() > 0 else 1 / 1.2
+        current = self.transform().m11()
+        target = max(0.12, min(3.0, current * factor))
+        if current > 0:
+            self.scale(target / current, target / current)
+
+    def home(self) -> None:
+        self.fitInView(self.home_rect, Qt.AspectRatioMode.KeepAspectRatio)
+
+    def show_universe(self) -> None:
+        self.fitInView(self.universe_rect, Qt.AspectRatioMode.KeepAspectRatio)
+
+
+class MapWindow(QMainWindow):
+    def __init__(self, sde_dir: Path, bridge_file: Path | None, bridge_json: Path | None,
+                 show_bridges: bool, focus_jumps: int):
+        super().__init__()
+        self.setWindowTitle("SOG System Map")
+        self.resize(1280, 820)
+        self.setMinimumSize(720, 480)
+
+        systems, edges, center_id, distances, focus_ids = load_universe(sde_dir, focus_jumps=focus_jumps)
+        scene = QGraphicsScene(self)
+        scene.setBackgroundBrush(QColor("#02080b"))
+        center = systems[center_id]
+        focus_span = max(
+            max(systems[key].x for key in focus_ids) - min(systems[key].x for key in focus_ids),
+            max(systems[key].y for key in focus_ids) - min(systems[key].y for key in focus_ids),
+            1.0,
+        )
+        map_scale = 1200.0 / focus_span
+        positions = {
+            key: QPointF((system.x - center.x) * map_scale, -(system.y - center.y) * map_scale)
+            for key, system in systems.items()
+        }
+        wormhole_regions = {
+            system.region_id for system in systems.values()
+            if system.name.startswith("J") and len(system.name) == 7 and system.name[1:].isdigit()
+        }
+        # EVE Space is the gate-connected component containing Jita; all
+        # disconnected systems remain available in the dedicated J-Space view.
+        space_ids = set(distances)
+        jspace_ids = set(systems) - space_ids
+
+        # The pale gray, purple, and red gate lines echo SOG's gate classes.
+        gate_pens = {
+            "local": QPen(QColor("#505860"), 0.8),
+            "constellation": QPen(QColor("#795080"), 1.0),
+            "region": QPen(QColor("#b84d65"), 1.2),
+        }
+        for source, destination, kind in edges:
+            if source not in space_ids or destination not in space_ids:
+                continue
+            a, b = positions[source], positions[destination]
+            scene.addLine(a.x(), a.y(), b.x(), b.y(), gate_pens[kind])
+
+        bridge_count = 0
+        if show_bridges and bridge_json is not None:
+            bridge_links = load_bridge_file(bridge_json)
+        elif show_bridges and bridge_file is not None and bridge_file.exists():
+            dynamic = decode_dynamic_store(bridge_file)
+            bridge_links = [
+                {"from_system_id": bridge.from_system_id, "to_system_id": bridge.to_system_id, "online": bridge.online}
+                for bridge in dynamic.jump_bridges
+            ]
+        else:
+            bridge_links = []
+        for bridge in bridge_links:
+            source_id = bridge.get("from_system_id")
+            destination_id = bridge.get("to_system_id")
+            if (not bridge.get("online", True) or source_id not in space_ids or destination_id not in space_ids):
+                continue
+            a, b = positions[source_id], positions[destination_id]
+            scene.addItem(CurvedLink(a, b, QColor("#56d640")))
+            bridge_count += 1
+
+        for system_id, system in systems.items():
+            if system_id not in space_ids:
+                continue
+            distance = distances.get(system_id)
+            scene.addItem(SystemItem(system, positions[system_id], distance, system_id == center_id))
+
+        xs = [positions[key].x() for key in space_ids]
+        ys = [positions[key].y() for key in space_ids]
+        universe_rect = QRectF(
+            min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
+        ).adjusted(-450, -450, 450, 450)
+        scene.setSceneRect(universe_rect)
+
+        focus_points = [positions[key] for key in focus_ids]
+        home_rect = QRectF(
+            min(p.x() for p in focus_points), min(p.y() for p in focus_points),
+            max(p.x() for p in focus_points) - min(p.x() for p in focus_points),
+            max(p.y() for p in focus_points) - min(p.y() for p in focus_points),
+        ).adjusted(-100, -100, 100, 100)
+
+        region_names: dict[int, str] = {}
+        for row in _iter_jsonl(sde_dir / "mapRegions.jsonl"):
+            region_id = row.get("_key", row.get("id"))
+            value = row.get("name", "Unknown")
+            if isinstance(region_id, int):
+                region_names[region_id] = value.get("en", "Unknown") if isinstance(value, dict) else str(value)
+
+        region_points: dict[int, list[QPointF]] = {}
+        for system_id, system in systems.items():
+            if system_id not in space_ids:
+                continue
+            region_points.setdefault(system.region_id, []).append(positions[system_id])
+        for region_id, points in region_points.items():
+            region_name = region_names.get(region_id)
+            if not region_name or region_name == "Unknown":
+                continue
+            left, right = min(p.x() for p in points), max(p.x() for p in points)
+            top, bottom = min(p.y() for p in points), max(p.y() for p in points)
+            region_span = max(right - left, bottom - top)
+            font_size = max(28, min(82, round(region_span * 0.12)))
+            scene.addItem(
+                RegionWatermarkItem(
+                    region_name,
+                    QPointF((left + right) / 2, (top + bottom) / 2),
+                    font_size,
+                )
+            )
+        universe_rect = universe_rect.united(scene.itemsBoundingRect()).adjusted(-40, -40, 40, 40)
+        scene.setSceneRect(universe_rect)
+
+        jscene = QGraphicsScene(self)
+        jscene.setBackgroundBrush(QColor("#02080b"))
+        # Treat SDE world coordinates (X,Y,Z) separately from the map's 2D
+        # display plane. X/Z best preserves the broad J-space groupings.
+        jscale = 1200.0 / max(
+            max(systems[key].x for key in jspace_ids) - min(systems[key].x for key in jspace_ids),
+            max(systems[key].z for key in jspace_ids) - min(systems[key].z for key in jspace_ids),
+            1.0,
+        ) if jspace_ids else 1.0
+        jcenter_x = sum(systems[key].x for key in jspace_ids) / max(len(jspace_ids), 1)
+        jcenter_z = sum(systems[key].z for key in jspace_ids) / max(len(jspace_ids), 1)
+        jpositions = {
+            key: QPointF((systems[key].x - jcenter_x) * jscale, -(systems[key].z - jcenter_z) * jscale)
+            for key in jspace_ids
+        }
+        # Preserve each J-region's spatial center, but spread its systems in a
+        # deterministic grid. This is a display layout, not a replacement for
+        # their true world coordinates used by calculations.
+        jregions: dict[int, list[int]] = {}
+        for key in jspace_ids:
+            jregions.setdefault(systems[key].region_id, []).append(key)
+        region_layout = []
+        for region_id, members in jregions.items():
+            members.sort()
+            cx = sum(jpositions[key].x() for key in members) / len(members)
+            cy = sum(jpositions[key].y() for key in members) / len(members)
+            cols = math.ceil(math.sqrt(len(members)))
+            spacing = 104.0
+            rows = math.ceil(len(members) / cols)
+            width, height = cols * spacing, rows * spacing
+            region_layout.append((region_id, members, cx, cy, cols, rows, width, height))
+
+        # Place region grids on a non-overlapping shelf layout. The original
+        # X/Z centroid sets the region order; grid extents determine spacing.
+        shelf_x = 0.0
+        shelf_y = 0.0
+        shelf_height = 0.0
+        region_layout.sort(key=lambda item: (item[3], item[2]))
+        max_width = max((item[6] for item in region_layout), default=1.0)
+        shelf_width = max(max_width * 3.0, math.sqrt(sum(item[6] * item[7] for item in region_layout)) * 2.2)
+        for region_id, members, cx, cy, cols, rows, width, height in region_layout:
+            if shelf_x and shelf_x + width > shelf_width:
+                shelf_x = 0.0
+                shelf_y += shelf_height + 100.0
+                shelf_height = 0.0
+            target_x, target_y = shelf_x + width / 2, shelf_y + height / 2
+            shelf_x += width + 100.0
+            shelf_height = max(shelf_height, height)
+            for index, key in enumerate(members):
+                col, row = index % cols, index // cols
+                jpositions[key] = QPointF(
+                    target_x + (col - (cols - 1) / 2) * spacing,
+                    target_y + (row - (rows - 1) / 2) * spacing,
+                )
+        jpoints = jpositions
+        if jpoints:
+            left, right = min(p.x() for p in jpoints.values()), max(p.x() for p in jpoints.values())
+            top, bottom = min(p.y() for p in jpoints.values()), max(p.y() for p in jpoints.values())
+            jrect = QRectF(left, top, max(right-left, 1), max(bottom-top, 1)).adjusted(-450, -450, 450, 450)
+            jscene.setSceneRect(jrect)
+            for system_id, system in systems.items():
+                if system_id in jspace_ids:
+                    item = SystemItem(system, jpositions[system_id], None, False)
+                    item._label_side = 4
+                    jscene.addItem(item)
+            for source, destination, kind in edges:
+                if source in jspace_ids and destination in jspace_ids:
+                    a, b = jpositions[source], jpositions[destination]
+                    jscene.addLine(a.x(), a.y(), b.x(), b.y(), gate_pens[kind])
+            jhome_rect = jrect
+        else:
+            jhome_rect = QRectF(-100, -100, 200, 200)
+        jview = MapView(jscene, jhome_rect, jhome_rect)
+
+        view = MapView(scene, home_rect, universe_rect)
+        j_positions_by_id = jpositions
+        self._search_systems = systems
+        self._eve_positions = positions
+        self._j_positions = j_positions_by_id
+        self._eve_ids = space_ids
+        self._j_ids = jspace_ids
+        self._map_stack = map_stack = QStackedWidget(self)
+        map_stack.addWidget(view)
+        map_stack.addWidget(jview)
+        self.setCentralWidget(map_stack)
+        self._space_views = (view, jview)
+        toolbar = QToolBar("Map", self)
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+        toolbar.addWidget(QLabel("  Zoom  "))
+        zoom_out = QToolButton()
+        zoom_out.setText("−")
+        zoom_out.setToolTip("Zoom out")
+        zoom_in = QToolButton()
+        zoom_in.setText("+")
+        zoom_in.setToolTip("Zoom in")
+        toolbar.addWidget(zoom_out)
+        zoom_combo = QComboBox()
+        zoom_combo.setEditable(False)
+        zoom_values = [12, 25, 50, 75, 100, 125, 150, 200, 250, 300]
+        zoom_combo.addItems([f"{value}%" for value in zoom_values])
+        zoom_combo.setCurrentText("100%")
+        zoom_combo.setMaximumWidth(85)
+        zoom_combo.setToolTip("Select a zoom percentage from 12% to 300%")
+        toolbar.addWidget(zoom_combo)
+        toolbar.addWidget(zoom_in)
+        map_selector = QComboBox()
+        map_selector.setEditable(False)
+        map_selector.addItems(["EVE Space", "J-Space"])
+        map_selector.setToolTip("Select which map to display")
+        toolbar.addWidget(map_selector)
+        search = QLineEdit()
+        search.setPlaceholderText("System name")
+        search.setClearButtonEnabled(True)
+        search.setMaximumWidth(180)
+        search.setToolTip("Enter a system name and press Enter to center the map")
+        toolbar.addWidget(search)
+        universe_button = QToolButton()
+        universe_button.setText("Universe")
+        universe_button.setToolTip("Fit the complete SDE universe in the map")
+        toolbar.addWidget(universe_button)
+        toolbar.addSeparator()
+        about_button = QToolButton()
+        about_button.setText("About")
+        about_button.setToolTip("About SOG - Son of Garpa and its data sources")
+        toolbar.addWidget(about_button)
+        zoom_out.clicked.connect(lambda: self._step_zoom(-1))
+        zoom_in.clicked.connect(lambda: self._step_zoom(1))
+        view.home()
+        universe_button.clicked.connect(view.show_universe)
+        map_selector.currentTextChanged.connect(
+            lambda selection: map_stack.setCurrentWidget(jview if selection == "J-Space" else view)
+        )
+        search.returnPressed.connect(lambda: self._find_system(search.text(), map_selector))
+        self._zoom_combo = zoom_combo
+        self._zoom_views = (view, jview)
+        zoom_combo.currentTextChanged.connect(self._set_zoom_all)
+        about_button.clicked.connect(self._show_about)
+
+        status = QStatusBar(self)
+        status.showMessage(
+            f"{region_names.get(center.region_id, 'Unknown')} | {len(systems):,} systems | {len(edges):,} gate links | "
+            f"{bridge_count:,} jump bridges | Initial view: {len(focus_ids)} systems within {focus_jumps} jumps of Jita"
+        )
+        self.setStatusBar(status)
+
+    def _set_zoom_all(self, value: str) -> None:
+        try:
+            percentage = float(value.strip().rstrip("%"))
+        except ValueError:
+            return
+        target = max(12.0, min(300.0, percentage)) / 100
+        for view in self._zoom_views:
+            current = view.transform().m11()
+            if current > 0:
+                view.scale(target / current, target / current)
+        normalized = f"{target * 100:g}%"
+        if self._zoom_combo.currentText() != normalized:
+            self._zoom_combo.setCurrentText(normalized)
+
+    def _step_zoom(self, direction: int) -> None:
+        current = self._zoom_views[0].transform().m11() * 100
+        target = max(12.0, min(300.0, current * (1.25 if direction > 0 else 0.8)))
+        self._set_zoom_all(f"{target:g}%")
+
+    def _find_system(self, query: str, map_selector: QComboBox) -> None:
+        key = next((key for key, system in self._search_systems.items()
+                    if system.name.casefold() == query.strip().casefold()), None)
+        if key is None:
+            self.statusBar().showMessage(f"System not found: {query.strip()}", 5000)
+            return
+        is_eve = key in self._eve_ids
+        view = self._zoom_views[0 if is_eve else 1]
+        selector_text = "EVE Space" if is_eve else "J-Space"
+        if map_selector.currentText() != selector_text:
+            map_selector.setCurrentText(selector_text)
+        point = (self._eve_positions if is_eve else self._j_positions)[key]
+        view.centerOn(point)
+        if view.transform().m11() < 0.75:
+            self._set_zoom_all("75%")
+            view.centerOn(point)
+        self.statusBar().showMessage(f"Centered on {self._search_systems[key].name}", 4000)
+
+    def _show_about(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"About {PROGRAM_NAME}")
+        dialog.setMinimumWidth(460)
+        layout = QVBoxLayout(dialog)
+        title = QLabel(f"<h2>{PROGRAM_NAME}</h2><p>Version {PROGRAM_VERSION}</p>")
+        title.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(title)
+        layout.addSpacing(8)
+        layout.addWidget(QLabel("Data sources"))
+        sources = QLabel(
+            "EVE Online Static Data Export (SDE), including the enhanced JSONL dataset.\n\n"
+            "EvE-Scout / Signal Cartel: community-reported Thera and Turnur wormhole connections.\n\n"
+            "Goonswarm Federation wiki: jump bridge snapshot, when supplied."
+        )
+        sources.setWordWrap(True)
+        layout.addWidget(sources)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        buttons.clicked.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Display the full EVE universe map, initially centered on Jita.")
+    parser.add_argument("--sde-dir", type=Path, default=None, help="SDE JSONL directory (defaults to the enhanced bundle).")
+    parser.add_argument("--dynamic-pbuf", type=Path, default=resolve_default_dynamic_store_path())
+    parser.add_argument("--bridge-json", type=Path, help="Use bridges from a wiki-import JSON file instead of the pbuf.")
+    parser.add_argument("--no-bridges", action="store_true", help="Hide jump bridges from the map.")
+    parser.add_argument("--focus-jumps", type=int, default=2, help="Gate-jump radius for the initial Jita view.")
+    args = parser.parse_args()
+    if args.focus_jumps < 1:
+        parser.error("--focus-jumps must be at least 1")
+    sde_dir = args.sde_dir or Path(__file__).resolve().parents[1] / "eve-online-static-data-3421648-enhanced-jsonl"
+    if not (sde_dir / "mapSolarSystems.jsonl").exists():
+        parser.error(f"mapSolarSystems.jsonl not found in {sde_dir}")
+
+    app = QApplication(sys.argv[:1])
+    try:
+        window = MapWindow(sde_dir, args.dynamic_pbuf, args.bridge_json, not args.no_bridges, args.focus_jumps)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        QMessageBox.critical(None, "Could not load map data", str(error))
+        return 1
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
