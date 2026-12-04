@@ -4,10 +4,15 @@ Standalone PySide6 prototype for viewing the full EVE system map. It opens aroun
 
 ## Setup
 
-From this directory, with Python 3.11 or newer installed:
+From this directory, activate the project-local virtual environment in PowerShell:
 
 ```powershell
-py -3.14 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+The environment includes a project-local Python runtime, so activation and execution do not require the original Python installation. If you need to run a command without activating it, use `.\.venv\Scripts\python.exe`.
+
+```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe -m gts.ui.map_demo
 ```

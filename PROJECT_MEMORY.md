@@ -3,11 +3,9 @@
 ## Project
 
 - Standalone cross-platform Python/PySide6 map prototype.
-- Project directory: `C:\Users\scott\PycharmProjects\garpa-map-demo`
 - Main UI: `gts/ui/map_demo.py`
-- Bundled enhanced SDE subset: `gts/eve-online-static-data-3421648-enhanced-jsonl`
-- Launch: `\.venv\Scripts\python.exe -m gts.ui.map_demo`
-- Python virtual environment uses Python 3.15 and PySide6. Do not run bytecode compilation commands that write into the project if avoidable; use `-B` / `PYTHONDONTWRITEBYTECODE=1` for checks.
+- Bundled CCP SDE subset: `gts/eve-online-static-data-3772124-jsonl` (build 3772124, release `20261202T110648Z`); prior dataset retained in `gts/archive/`.
+- Local checkout path, interpreter, and environment-specific commands are documented in `LOCAL_ENVIRON.md`.
 
 ## Current UI and data behavior
 
@@ -32,7 +30,7 @@
 
 ## SDE reference
 
-- The bundle has four JSONL files: `mapSolarSystems.jsonl` (8,490), `mapStargates.jsonl` (13,978 directed endpoint records), `mapRegions.jsonl` (114), `npcStations.jsonl` (5,210).
+- The current build 3772124 bundle includes `mapSolarSystems.jsonl` (8,490), `mapStargates.jsonl` (13,982 directed endpoint records), `mapRegions.jsonl` (114), `npcStations.jsonl` (5,211), plus filtered planet, moon, corporation, and station-operation tables used to derive station names. Release metadata is in `gts/eve-online-static-data-3772124-jsonl/sde-release.json`.
 - A field-by-field dictionary, relationships, coordinate explanation, and subset limitations are in `README.md` under “SDE Data Dictionary”.
 - 2,597 J-numbered systems occur in 30 J-space regions in this bundle. Dynamic wormhole connections are not represented by static stargates.
 
@@ -48,6 +46,5 @@
 
 1. Read this file and `README.md`.
 2. Inspect `gts/ui/map_demo.py` and `git status` before making edits; preserve any user changes.
-3. Ask for filesystem access if needed because the project is outside the default workspace root.
-4. Treat the existing J-space regular-grid display as the accepted baseline unless the user asks to revisit it.
-5. Keep replies concise, terse, and professional.
+3. Treat the existing J-space regular-grid display as the accepted baseline unless the user asks to revisit it.
+4. Keep replies concise, terse, and professional.
