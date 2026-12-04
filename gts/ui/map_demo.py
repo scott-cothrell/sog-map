@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 from typing import Any, Iterable
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,15 +27,28 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QLineEdit,
     QLabel,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from gts.persistence.bridge_wiki import load_bridge_file
+from gts.persistence.evescout import fetch_hub_connections
 from gts.persistence.pbuf import decode_dynamic_store, resolve_default_dynamic_store_path
 
 PROGRAM_NAME = "SOG - Son of Garpa"
 PROGRAM_VERSION = "0.1"
+
+
+class EvEScoutFetchThread(QThread):
+    result_ready = Signal(object, object)
+
+    def run(self) -> None:
+        try:
+            self.result_ready.emit(fetch_hub_connections(), None)
+        except Exception as exc:
+            self.result_ready.emit(None, str(exc))
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +62,13 @@ class MapSystem:
     y: float
     z: float
     has_station: bool = False
+    region_name: str = ""
+    security_class: str = ""
+    faction_id: int | None = None
+    wormhole_class_id: int | None = None
+    planet_count: int = 0
+    stargate_count: int = 0
+    station_count: int = 0
 
 
 def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
@@ -61,18 +81,28 @@ def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
 def load_universe(sde_dir: Path, center_name: str = "Jita", focus_jumps: int = 2):
     """Load compact coordinates and gate connections for the full SDE universe."""
 
-    station_systems: set[int] = set()
+    station_counts: dict[int, int] = {}
     station_path = sde_dir / "npcStations.jsonl"
     if station_path.exists():
         for row in _iter_jsonl(station_path):
             system_id = row.get("solarSystemID", row.get("systemID"))
             if isinstance(system_id, int):
-                station_systems.add(system_id)
+                station_counts[system_id] = station_counts.get(system_id, 0) + 1
+
+    region_names: dict[int, str] = {}
+    region_path = sde_dir / "mapRegions.jsonl"
+    if region_path.exists():
+        for row in _iter_jsonl(region_path):
+            region_id = row.get("_key", row.get("id", row.get("regionID")))
+            value = row.get("name", "")
+            name = value.get("en", "") if isinstance(value, dict) else str(value)
+            if isinstance(region_id, int) and name:
+                region_names[region_id] = name
 
     systems: dict[int, MapSystem] = {}
     names: dict[str, int] = {}
     for row in _iter_jsonl(sde_dir / "mapSolarSystems.jsonl"):
-        key = row.get("_key", row.get("id"))
+        key = row.get("_key", row.get("id", row.get("solarSystemID")))
         position = row.get("position2D") or row.get("position")
         name = row.get("name", "")
         if isinstance(name, dict):
@@ -93,7 +123,14 @@ def load_universe(sde_dir: Path, center_name: str = "Jita", focus_jumps: int = 2
             x=float(x),
             y=float(y),
             z=float(z),
-            has_station=key in station_systems,
+            has_station=key in station_counts,
+            region_name=region_names.get(int(row.get("regionID", 0)), ""),
+            security_class=str(row.get("securityClass", "")),
+            faction_id=row.get("factionID") if isinstance(row.get("factionID"), int) else None,
+            wormhole_class_id=row.get("wormholeClassID") if isinstance(row.get("wormholeClassID"), int) else None,
+            planet_count=len(row.get("planetIDs") or []),
+            stargate_count=len(row.get("stargateIDs") or []),
+            station_count=station_counts.get(key, 0),
         )
         systems[key] = system
         names[system.name.casefold()] = key
@@ -150,13 +187,38 @@ class SystemItem(QGraphicsItem):
         self.is_center = is_center
         self.setPos(position)
         self.setZValue(3)
-        hop_text = f"\nGate jumps from Jita: {hops}" if hops is not None else ""
         security_text = f"{system.security:.2f}" if system.security is not None else "Unknown"
-        self.setToolTip(f"{system.name}\nSecurity: {security_text}{hop_text}")
+        details = [
+            system.name,
+            f"System ID: {system.id}",
+            f"Security: {security_text}" + (f" ({system.security_class})" if system.security_class else ""),
+            f"Region: {system.region_name}" if system.region_name else f"Region ID: {system.region_id}",
+            f"Constellation ID: {system.constellation_id}",
+            f"Planets: {system.planet_count}",
+            f"Stargates: {system.stargate_count}",
+            f"NPC stations: {system.station_count}",
+        ]
+        if system.faction_id is not None:
+            details.append(f"Faction ID: {system.faction_id}")
+        if system.wormhole_class_id is not None:
+            space_type = {7: "High-Sec", 8: "Low Sec", 9: "Null-Sec"}.get(
+                system.wormhole_class_id,
+                f"Wormhole class {system.wormhole_class_id}",
+            )
+            details.append(f"Space type: {space_type}")
+        if hops is not None:
+            details.append(f"Gate jumps from Jita: {hops}")
+        self.setToolTip("\n".join(details))
         self._label_side = (system.id % 8)
 
     def boundingRect(self) -> QRectF:
         return QRectF(-65, -27, 145, 53)
+
+    def shape(self) -> QPainterPath:
+        """Restrict hover and picking to the visible system marker, not its label."""
+        marker_shape = QPainterPath()
+        marker_shape.addEllipse(QPointF(0, 0), 13.0, 13.0)
+        return marker_shape
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         del option, widget
@@ -215,7 +277,7 @@ class SystemItem(QGraphicsItem):
 
 
 class CurvedLink(QGraphicsPathItem):
-    def __init__(self, start: QPointF, end: QPointF, color: QColor):
+    def __init__(self, start: QPointF, end: QPointF, color: QColor, tooltip: str = ""):
         path = QPainterPath(start)
         delta = end - start
         normal = QPointF(-delta.y(), delta.x())
@@ -227,6 +289,8 @@ class CurvedLink(QGraphicsPathItem):
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         self.setPen(pen)
         self.setZValue(1)
+        if tooltip:
+            self.setToolTip(tooltip)
 
 
 def _watermark_style(zoom: float, base_font_size: int) -> tuple[float, int]:
@@ -234,7 +298,7 @@ def _watermark_style(zoom: float, base_font_size: int) -> tuple[float, int]:
     scale = max(0.05, abs(zoom))
     screen_font_size = base_font_size if scale >= 0.9 else base_font_size * (scale + 0.08)
     scene_font_size = screen_font_size / scale
-    alpha = min(255, 72 + int(max(0.0, 0.5 - scale) * 400))
+    alpha = min(255, 89 + int(max(0.0, 0.5 - scale) * 400))
     return scene_font_size, alpha
 
 
@@ -267,7 +331,7 @@ class RegionWatermarkItem(QGraphicsItem):
         font.setPointSizeF(scene_font_size)
         painter.setFont(font)
 
-        painter.setPen(QColor(20, 73, 61, alpha))
+        painter.setPen(QColor(255, 255, 0, alpha))
         painter.drawText(self._bounds, Qt.AlignmentFlag.AlignCenter, self.name)
 
 
@@ -320,13 +384,25 @@ class MapWindow(QMainWindow):
             key: QPointF((system.x - center.x) * map_scale, -(system.y - center.y) * map_scale)
             for key, system in systems.items()
         }
+        try:
+            live_connections = fetch_hub_connections()
+            evescout_error = None
+        except Exception as exc:
+            live_connections = []
+            evescout_error = str(exc)
         wormhole_regions = {
             system.region_id for system in systems.values()
             if system.name.startswith("J") and len(system.name) == 7 and system.name[1:].isdigit()
         }
-        # EVE Space is the gate-connected component containing Jita; all
-        # disconnected systems remain available in the dedicated J-Space view.
+        # EVE Space is the gate-connected component containing Jita, plus the
+        # Thera route-display node. Other disconnected systems stay in J-Space.
         space_ids = set(distances)
+        thera_id = next((key for key, system in systems.items()
+                         if system.name.casefold() == "thera"), None)
+        if thera_id is None:
+            thera_id = -1
+            systems[thera_id] = MapSystem(thera_id, "Thera", 0, 0, None, 0, 0, 0)
+        space_ids.add(thera_id)
         jspace_ids = set(systems) - space_ids
 
         # The pale gray, purple, and red gate lines echo SOG's gate classes.
@@ -361,6 +437,24 @@ class MapWindow(QMainWindow):
             scene.addItem(CurvedLink(a, b, QColor("#56d640")))
             bridge_count += 1
 
+        route_space_ids = set(distances)
+        space_xs = [positions[key].x() for key in route_space_ids]
+        space_ys = [positions[key].y() for key in route_space_ids]
+        map_width = max(space_xs) - min(space_xs)
+        thera_position = QPointF(max(space_xs) + max(500.0, map_width * 0.08),
+                                 (min(space_ys) + max(space_ys)) / 2)
+        positions[thera_id] = thera_position
+        self._evescout_scene = scene
+        self._evescout_positions = positions
+        self._evescout_systems = systems
+        self._evescout_space_ids = space_ids
+        self._evescout_jspace_ids = jspace_ids
+        self._evescout_thera_id = thera_id
+        self._evescout_turnur_id = next((key for key, system in systems.items()
+                                         if system.name.casefold() == "turnur"), None)
+        self._evescout_items: list[QGraphicsItem] = []
+        self._replace_evescout_links(live_connections)
+
         for system_id, system in systems.items():
             if system_id not in space_ids:
                 continue
@@ -372,6 +466,8 @@ class MapWindow(QMainWindow):
         universe_rect = QRectF(
             min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
         ).adjusted(-450, -450, 450, 450)
+        universe_rect = universe_rect.united(QRectF(thera_position.x() - 250,
+                                                     thera_position.y() - 200, 500, 400))
         scene.setSceneRect(universe_rect)
 
         focus_points = [positions[key] for key in focus_ids]
@@ -383,7 +479,7 @@ class MapWindow(QMainWindow):
 
         region_names: dict[int, str] = {}
         for row in _iter_jsonl(sde_dir / "mapRegions.jsonl"):
-            region_id = row.get("_key", row.get("id"))
+            region_id = row.get("_key", row.get("id", row.get("regionID")))
             value = row.get("name", "Unknown")
             if isinstance(region_id, int):
                 region_names[region_id] = value.get("en", "Unknown") if isinstance(value, dict) else str(value)
@@ -532,7 +628,17 @@ class MapWindow(QMainWindow):
         universe_button.setText("Universe")
         universe_button.setToolTip("Fit the complete SDE universe in the map")
         toolbar.addWidget(universe_button)
+        refresh_evescout_button = QToolButton()
+        refresh_evescout_button.setText("Refresh EvE-Scout")
+        refresh_evescout_button.setToolTip("Fetch the latest Thera and Turnur connections")
+        toolbar.addWidget(refresh_evescout_button)
         toolbar.addSeparator()
+        toolbar_spacer = QWidget()
+        toolbar_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        toolbar.addWidget(toolbar_spacer)
         about_button = QToolButton()
         about_button.setText("About")
         about_button.setToolTip("About SOG - Son of Garpa and its data sources")
@@ -541,21 +647,127 @@ class MapWindow(QMainWindow):
         zoom_in.clicked.connect(lambda: self._step_zoom(1))
         view.home()
         universe_button.clicked.connect(view.show_universe)
+        refresh_evescout_button.clicked.connect(self._refresh_evescout)
+        self._refresh_evescout_button = refresh_evescout_button
+        self._evescout_thread: EvEScoutFetchThread | None = None
         map_selector.currentTextChanged.connect(
             lambda selection: map_stack.setCurrentWidget(jview if selection == "J-Space" else view)
         )
         search.returnPressed.connect(lambda: self._find_system(search.text(), map_selector))
         self._zoom_combo = zoom_combo
         self._zoom_views = (view, jview)
+        self._evescout_view = view
         zoom_combo.currentTextChanged.connect(self._set_zoom_all)
         about_button.clicked.connect(self._show_about)
 
         status = QStatusBar(self)
-        status.showMessage(
-            f"{region_names.get(center.region_id, 'Unknown')} | {len(systems):,} systems | {len(edges):,} gate links | "
-            f"{bridge_count:,} jump bridges | Initial view: {len(focus_ids)} systems within {focus_jumps} jumps of Jita"
+        self._status_base = (
+            f"{region_names.get(center.region_id, 'Unknown')} | {len(systems):,} systems | "
+            f"{len(edges):,} gate links | {bridge_count:,} jump bridges"
         )
+        status.showMessage(
+            f"{self._status_base} | EvE-Scout: {len(live_connections)} live connections | "
+            f"Initial view: {len(focus_ids)} systems within {focus_jumps} jumps of Jita"
+        )
+        if evescout_error:
+            status.setToolTip(f"EvE-Scout connections unavailable: {evescout_error}")
         self.setStatusBar(status)
+
+    def _replace_evescout_links(self, connections) -> int:
+        for item in self._evescout_items:
+            self._evescout_scene.removeItem(item)
+        self._evescout_items.clear()
+        shown = 0
+        jspace_targets = sorted(
+            {
+                connection.destination_id
+                for connection in connections
+                if connection.destination_id in self._evescout_jspace_ids
+                and connection.hub.casefold() in {"thera", "turnur"}
+            },
+            key=lambda system_id: self._evescout_systems[system_id].name.casefold(),
+        )
+        arc_radius = 700.0
+        arc_positions: dict[int, QPointF] = {}
+        count = len(jspace_targets)
+        for index, system_id in enumerate(jspace_targets):
+            angle = math.radians(-70 + 140 * index / max(count - 1, 1))
+            if count == 1:
+                angle = 0.0
+            arc_positions[system_id] = QPointF(
+                self._evescout_positions[self._evescout_thera_id].x() + arc_radius * math.cos(angle),
+                self._evescout_positions[self._evescout_thera_id].y() + arc_radius * math.sin(angle),
+            )
+            node = SystemItem(self._evescout_systems[system_id], arc_positions[system_id], None, False)
+            node.setToolTip(f"{self._evescout_systems[system_id].name}\nJ-space exit reported by EvE-Scout")
+            self._evescout_scene.addItem(node)
+            self._evescout_items.append(node)
+
+        for connection in connections:
+            destination_id = connection.destination_id
+            if (destination_id not in self._evescout_space_ids
+                    and destination_id not in self._evescout_jspace_ids):
+                continue
+            if connection.hub.casefold() == "thera":
+                source_id = self._evescout_thera_id
+                source_name = "Thera"
+            elif connection.hub.casefold() == "turnur":
+                source_id = self._evescout_turnur_id
+                source_name = "Turnur"
+            else:
+                continue
+            if source_id not in self._evescout_positions:
+                continue
+            destination = self._evescout_systems[destination_id]
+            destination_position = arc_positions.get(destination_id, self._evescout_positions.get(destination_id))
+            if destination_position is None:
+                continue
+            details = [f"EvE-Scout: {source_name} ↔ {destination.name}"]
+            if connection.wormhole_type:
+                details.append(f"Wormhole: {connection.wormhole_type}")
+            if connection.hub_signature or connection.signature:
+                details.append(f"Signatures: {connection.hub_signature} / {connection.signature}")
+            if connection.expires_at:
+                details.append(f"Expires: {connection.expires_at}")
+            item = CurvedLink(
+                self._evescout_positions[source_id],
+                destination_position,
+                QColor("#56d640"),
+                "\n".join(details),
+            )
+            self._evescout_scene.addItem(item)
+            self._evescout_items.append(item)
+            shown += 1
+        if hasattr(self, "_evescout_view"):
+            bounds = self._evescout_scene.itemsBoundingRect().adjusted(-40, -40, 40, 40)
+            self._evescout_scene.setSceneRect(bounds)
+            self._evescout_view.universe_rect = bounds
+        return shown
+
+    def _refresh_evescout(self) -> None:
+        if self._evescout_thread is not None and self._evescout_thread.isRunning():
+            return
+        self._refresh_evescout_button.setEnabled(False)
+        self.statusBar().showMessage("Fetching latest EvE-Scout connections…")
+        thread = EvEScoutFetchThread(self)
+        self._evescout_thread = thread
+        thread.result_ready.connect(self._on_evescout_refresh_finished)
+        thread.finished.connect(self._on_evescout_thread_finished)
+        thread.start()
+
+    def _on_evescout_refresh_finished(self, connections, error) -> None:
+        if error:
+            self.statusBar().showMessage(f"EvE-Scout refresh failed: {error}", 8000)
+            return
+        shown = self._replace_evescout_links(connections)
+        self.statusBar().showMessage(f"{self._status_base} | EvE-Scout: {shown} live connections")
+
+    def _on_evescout_thread_finished(self) -> None:
+        self._refresh_evescout_button.setEnabled(True)
+        thread = self._evescout_thread
+        self._evescout_thread = None
+        if thread is not None:
+            thread.deleteLater()
 
     def _set_zoom_all(self, value: str) -> None:
         try:
@@ -606,8 +818,7 @@ class MapWindow(QMainWindow):
         layout.addWidget(QLabel("Data sources"))
         sources = QLabel(
             "EVE Online Static Data Export (SDE), including the enhanced JSONL dataset.\n\n"
-            "EvE-Scout / Signal Cartel: community-reported Thera and Turnur wormhole connections.\n\n"
-            "Goonswarm Federation wiki: jump bridge snapshot, when supplied."
+            "EvE-Scout / Signal Cartel: community-reported Thera and Turnur wormhole connections."
         )
         sources.setWordWrap(True)
         layout.addWidget(sources)
@@ -628,7 +839,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.focus_jumps < 1:
         parser.error("--focus-jumps must be at least 1")
-    sde_dir = args.sde_dir or Path(__file__).resolve().parents[1] / "eve-online-static-data-3421648-enhanced-jsonl"
+    sde_dir = args.sde_dir or Path(__file__).resolve().parents[1] / "eve-online-static-data-3772124-jsonl"
     if not (sde_dir / "mapSolarSystems.jsonl").exists():
         parser.error(f"mapSolarSystems.jsonl not found in {sde_dir}")
 

@@ -1,0 +1,22 @@
+{
+  "source": "CCP EVE Static Data Export API",
+  "release": "20261202T110648Z",
+  "buildNumber": 3772124,
+  "releaseDate": "2026-12-02T11:06:48Z",
+  "tables": [
+    "mapRegions",
+    "mapSolarSystems",
+    "mapStargates",
+    "npcStations",
+    "mapPlanets",
+    "mapMoons",
+    "npcCorporations",
+    "stationOperations"
+  ],
+  "stationNamesPreservedFrom": "3421648 enhanced JSONL",
+  "filteredTables": {
+    "mapPlanets": "Records for planet orbits referenced by NPC stations and the parent planets of station-orbit moons.",
+    "mapMoons": "Records referenced by NPC station orbitID values."
+  },
+  "nameDerivation": "CCP celestial naming rules; existing station names are retained, and missing names are derived from orbit, owner corporation, and station operation."
+}

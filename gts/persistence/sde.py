@@ -8,12 +8,27 @@ from gts.models.static import Agent, Constellation, Corporation, Faction, Region
 
 
 _SDE_BASE_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_OFFICIAL_SDE_DIR = _SDE_BASE_DIR / "eve-online-static-data-3421648-jsonl"
-DEFAULT_ENHANCED_SDE_DIR = _SDE_BASE_DIR / "eve-online-static-data-3421648-enhanced-jsonl"
+DEFAULT_OFFICIAL_SDE_DIR = _SDE_BASE_DIR / "eve-online-static-data-3772124-jsonl"
+DEFAULT_ENHANCED_SDE_DIR = _SDE_BASE_DIR / "eve-online-static-data-3772124-jsonl"
+
+_SDE_KEY_FIELDS = {
+    "mapRegions.jsonl": "regionID",
+    "mapConstellations.jsonl": "constellationID",
+    "mapSolarSystems.jsonl": "solarSystemID",
+    "mapStargates.jsonl": "stargateID",
+    "mapPlanets.jsonl": "planetID",
+    "mapMoons.jsonl": "moonID",
+    "npcStations.jsonl": "stationID",
+    "factions.jsonl": "factionID",
+    "npcCorporations.jsonl": "corporationID",
+    "npcCharacters.jsonl": "characterID",
+    "stationOperations.jsonl": "operationID",
+    "types.jsonl": "typeID",
+}
 
 
 def resolve_default_sde_dir() -> Path:
-    """Return the preferred SDE directory, favoring the enhanced bundle."""
+    """Return the current bundled SDE directory."""
 
     if DEFAULT_ENHANCED_SDE_DIR.exists():
         return DEFAULT_ENHANCED_SDE_DIR
@@ -35,7 +50,11 @@ def _load_jsonl_map(base_dir: Path, filename: str) -> dict[int, dict[str, Any]]:
         return {}
     records: dict[int, dict[str, Any]] = {}
     for record in _iter_jsonl(path):
-        key = record.get("_key", record.get("id"))
+        key = record.get("_key")
+        if not isinstance(key, int):
+            key = record.get("id")
+        if not isinstance(key, int):
+            key = record.get(_SDE_KEY_FIELDS.get(filename, ""))
         if isinstance(key, int):
             records[key] = record
     return records
@@ -48,6 +67,69 @@ def _name_from(record: dict[str, Any], default: str = "") -> str:
     if isinstance(value, dict):
         return str(value.get("en") or next((v for v in value.values() if isinstance(v, str) and v), default))
     return default
+
+
+def _roman_numeral(value: Any) -> str:
+    if not isinstance(value, int) or value < 1:
+        return ""
+    numerals = ((1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+                (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"))
+    result = []
+    for number, symbol in numerals:
+        count, value = divmod(value, number)
+        result.append(symbol * count)
+    return "".join(result)
+
+
+def _planet_name(record: dict[str, Any], system_names: dict[int, str]) -> str:
+    explicit_name = _name_from(record)
+    if explicit_name:
+        return explicit_name
+    system_id = record.get("solarSystemID")
+    system_name = system_names.get(system_id, "") if isinstance(system_id, int) else ""
+    index = _roman_numeral(record.get("celestialIndex"))
+    return f"{system_name} {index}".strip()
+
+
+def _station_orbit_name(
+    orbit_id: Any,
+    system_names: dict[int, str],
+    planets: dict[int, dict[str, Any]],
+    moons: dict[int, dict[str, Any]],
+) -> str:
+    if not isinstance(orbit_id, int):
+        return ""
+    planet = planets.get(orbit_id)
+    if planet is not None:
+        return _planet_name(planet, system_names)
+    moon = moons.get(orbit_id)
+    if moon is None:
+        return ""
+    parent = planets.get(moon.get("orbitID"))
+    parent_name = _planet_name(parent, system_names) if parent is not None else ""
+    moon_index = moon.get("orbitIndex")
+    if parent_name and isinstance(moon_index, int):
+        return f"{parent_name} - Moon {moon_index}"
+    return ""
+
+
+def _derive_station_name(
+    record: dict[str, Any],
+    system_names: dict[int, str],
+    planets: dict[int, dict[str, Any]],
+    moons: dict[int, dict[str, Any]],
+    corporations: dict[int, dict[str, Any]],
+    operations: dict[int, dict[str, Any]],
+) -> str:
+    orbit_name = _station_orbit_name(record.get("orbitID"), system_names, planets, moons)
+    owner_id = record.get("ownerID")
+    corporation = _name_from(corporations.get(owner_id, {})) if isinstance(owner_id, int) else ""
+    parts = [orbit_name, corporation]
+    operation_id = record.get("operationID")
+    operation = _name_from({"name": operations[operation_id].get("operationName")}) if isinstance(operation_id, int) and operation_id in operations else ""
+    if record.get("useOperationName") is True and operation:
+        parts.append(operation)
+    return f"{parts[0]} - {' '.join(parts[1:])}" if orbit_name and corporation else ""
 
 
 def _position3d(record: dict[str, Any]) -> tuple[float, float, float] | None:
@@ -66,7 +148,7 @@ def _attach_planets(system: SolarSystem, planets_by_system: dict[int, list[dict[
 
 
 def _build_ship(record: dict[str, Any]) -> Ship | None:
-    key = record.get("_key", record.get("id"))
+    key = record.get("_key", record.get("id", record.get("typeID")))
     if not isinstance(key, int):
         return None
     name = _name_from(record)
@@ -105,7 +187,7 @@ def _build_ship(record: dict[str, Any]) -> Ship | None:
 
 
 def _build_station(record: dict[str, Any]) -> Station | None:
-    key = record.get("_key", record.get("id"))
+    key = record.get("_key", record.get("id", record.get("stationID")))
     system_id = record.get("solarSystemID", record.get("systemID"))
     if not isinstance(key, int) or not isinstance(system_id, int):
         return None
@@ -115,7 +197,7 @@ def _build_station(record: dict[str, Any]) -> Station | None:
 
 
 def _build_agent(record: dict[str, Any]) -> Agent | None:
-    key = record.get("_key", record.get("id"))
+    key = record.get("_key", record.get("id", record.get("characterID")))
     if not isinstance(key, int):
         return None
     name = _name_from(record, str(key))
@@ -148,9 +230,11 @@ def load_static_store_from_sde(base_dir: Path | str | None = None) -> StaticStor
     systems = _load_jsonl_map(sde_dir, "mapSolarSystems.jsonl")
     stargates = _load_jsonl_map(sde_dir, "mapStargates.jsonl")
     planets = _load_jsonl_map(sde_dir, "mapPlanets.jsonl")
+    moons = _load_jsonl_map(sde_dir, "mapMoons.jsonl")
     stations = _load_jsonl_map(sde_dir, "npcStations.jsonl")
     factions = _load_jsonl_map(sde_dir, "factions.jsonl")
     corporations = _load_jsonl_map(sde_dir, "npcCorporations.jsonl")
+    operations = _load_jsonl_map(sde_dir, "stationOperations.jsonl")
     agents = _load_jsonl_map(sde_dir, "npcCharacters.jsonl")
     types = _load_jsonl_map(sde_dir, "types.jsonl")
 
@@ -230,7 +314,10 @@ def load_static_store_from_sde(base_dir: Path | str | None = None) -> StaticStor
     store.star_gates = []
     for key, record in sorted(stargates.items()):
         system_id = record.get("solarSystemID", record.get("systemID"))
+        destination = record.get("destination")
         destination_id = record.get("destinationSystemID", record.get("destinationID"))
+        if not isinstance(destination_id, int) and isinstance(destination, dict):
+            destination_id = destination.get("solarSystemID")
         if not isinstance(system_id, int) or not isinstance(destination_id, int):
             continue
         gate = StarGate(
@@ -244,7 +331,11 @@ def load_static_store_from_sde(base_dir: Path | str | None = None) -> StaticStor
         if system_id in system_objects:
             system_objects[system_id].stargates.append(gate)
 
+    system_names = {key: _name_from(record, str(key)) for key, record in systems.items()}
     for key, record in sorted(stations.items()):
+        if not _name_from(record):
+            record = dict(record)
+            record["name"] = _derive_station_name(record, system_names, planets, moons, corporations, operations)
         station = _build_station(record)
         if station is None:
             continue

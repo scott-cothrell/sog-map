@@ -1,5 +1,8 @@
 *.pyc
 *.egg-info/
 .venv/
+/.python/
+/.python-embed.zip
+/.codex/
 .idea/
 __pycache__/

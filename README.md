@@ -12,7 +12,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m gts.ui.map_demo
 ```
 
-The bundled SDE subset contains the system, gate, region, and NPC-station files used by the demo. Use **Universe** to fit all regions; pan and zoom to explore. Region watermarks strengthen as you zoom out.
+The bundled CCP SDE subset is build **3772124** (release `20261202T110648Z`) and contains the system, gate, region, and NPC-station files used by the demo. Release details are in `gts/eve-online-static-data-3772124-jsonl/sde-release.json`. The previous dataset is retained under `gts/archive/`. Hover over a system to see its security, region, planet/gate/station counts, and other static details. Use **Universe** to fit all regions; pan and zoom to explore. Region watermarks strengthen as you zoom out.
 
 ## Jump bridges
 
@@ -34,7 +34,7 @@ The map can instead use the SOG runtime bridge data with `--dynamic-pbuf PATH`, 
 
 ## SDE Data Dictionary
 
-The bundled enhanced SDE subset is read-only JSON Lines (JSONL): one JSON object per record. `_key` is the primary identifier in each file. Names and descriptions may be localized objects keyed by language code; use `en` for English where available. Fields can be absent when they do not apply.
+The bundled SDE subset is read-only JSON Lines (JSONL): one JSON object per record. CCP's table-specific identifier fields are used as record keys. Names and descriptions may be localized objects keyed by language code; use `en` for English where available. Fields can be absent when they do not apply.
 
 ### `mapSolarSystems.jsonl` (8,490 records)
 
@@ -42,7 +42,7 @@ One record per solar system.
 
 | Field | Meaning |
 |---|---|
-| `_key` | Solar system ID. |
+| `solarSystemID` | Solar system ID. |
 | `name` | Localized system name. |
 | `regionID`, `constellationID` | Parent region and constellation IDs. |
 | `position` | Three-dimensional world position in meters (`x`, `y`, `z`). |
@@ -59,13 +59,13 @@ One record per solar system.
 | `disallowedAnchorCategories`, `disallowedAnchorGroups` | Lists of category/group IDs that cannot be anchored in the system. |
 | `visualEffect` | Optional visual-effect identifier. |
 
-### `mapStargates.jsonl` (13,978 records)
+### `mapStargates.jsonl` (13,982 records)
 
 One directed gate record per endpoint; normal connections are represented at both ends.
 
 | Field | Meaning |
 |---|---|
-| `_key` | Stargate ID. |
+| `stargateID` | Stargate ID. |
 | `name` | Localized gate name. |
 | `solarSystemID` | System containing this gate. |
 | `destination.solarSystemID` | Destination system ID. |
@@ -79,7 +79,7 @@ One record per region.
 
 | Field | Meaning |
 |---|---|
-| `_key` | Region ID. |
+| `regionID` | Region ID. |
 | `name`, `description` | Localized region name and description. |
 | `constellationIDs` | IDs of member constellations. |
 | `position` | Three-dimensional region/map position in meters. |
@@ -87,17 +87,30 @@ One record per region.
 | `nebulaID` | Background nebula identifier, when defined. |
 | `wormholeClassID` | Wormhole-region class/category identifier when applicable. |
 
-### `npcStations.jsonl` (5,210 records)
+### `npcStations.jsonl` (5,211 records)
 
 One record per NPC station.
 
 | Field | Meaning |
 |---|---|
-| `_key` | Station ID. |
-| `name` | Localized station name. |
+| `stationID` | Station ID. |
+| `name` | Localized name when present. Otherwise, the loader derives it from the orbit, owner corporation, and operation using CCP's celestial naming rules. |
 | `solarSystemID` | System containing the station. |
 | `position` | Station position in 3D world coordinates, in meters. |
 | `typeID` | Static-data station type ID. |
+
+### Station-name reference tables
+
+The following bundled SDE tables provide the references needed to derive station names when CCP's `npcStations` record omits `name`. The planet and moon tables are filtered to station orbits and the parent planets those moon orbits require.
+
+| File | Records | Fields used |
+|---|---:|---|
+| `mapPlanets.jsonl` | 3,652 | `planetID`, `celestialIndex`, `solarSystemID` |
+| `mapMoons.jsonl` | 3,819 | `moonID`, `orbitID`, `orbitIndex`, `solarSystemID` |
+| `npcCorporations.jsonl` | 283 | `corporationID`, localized `name` |
+| `stationOperations.jsonl` | 70 | `operationID`, localized `operationName` |
+
+Planet orbit names use the solar-system name and Roman-numeral celestial index. Moon orbit names append `- Moon <orbitIndex>` to their parent planet name. Station names then append the owner corporation and, when `useOperationName` is true, the operation name.
 | `ownerID` | Owning corporation/entity ID. |
 | `operationID` | Station operation ID. |
 | `orbitID`, `orbitIndex` | Orbiting celestial ID and orbit index, when available. |
