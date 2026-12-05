@@ -19,6 +19,8 @@ The environment includes a project-local Python runtime, so activation and execu
 
 The bundled CCP SDE subset is build **3772124** (release `20261202T110648Z`) and contains the system, gate, region, and NPC-station files used by the demo. Release details are in `gts/eve-online-static-data-3772124-jsonl/sde-release.json`. The previous dataset is retained under `gts/archive/`. Hover over a system to see its security, region, planet/gate/station counts, and other static details. Use **Universe** to fit all regions; pan and zoom to explore. Region watermarks strengthen as you zoom out.
 
+The map fetches current sovereignty claims from CCP ESI when it opens. Hover over a system to see its alliance or faction holder, or whether it is unclaimed. **Refresh Sovereignty** fetches the claims again. If ESI is unavailable or a system is absent from the response, its sovereignty displays as **Unknown**.
+
 ## Jump bridges
 
 This project includes `jump_bridges_wiki.json`, the last imported bridge snapshot. To display it:

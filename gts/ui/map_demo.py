@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import argparse
 import json
 import math
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 from typing import Any, Iterable
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
 from gts.persistence.bridge_wiki import load_bridge_file
 from gts.persistence.evescout import fetch_hub_connections
 from gts.persistence.pbuf import decode_dynamic_store, resolve_default_dynamic_store_path
+from gts.persistence.sovereignty import SovereigntyClaim, fetch_sovereignty
 
 PROGRAM_NAME = "SOG - Son of Garpa"
 PROGRAM_VERSION = "0.1"
@@ -46,7 +48,18 @@ class EvEScoutFetchThread(QThread):
 
     def run(self) -> None:
         try:
-            self.result_ready.emit(fetch_hub_connections(), None)
+            connections = fetch_hub_connections()
+            self.result_ready.emit((connections, datetime.now(timezone.utc)), None)
+        except Exception as exc:
+            self.result_ready.emit(None, str(exc))
+
+
+class SovereigntyFetchThread(QThread):
+    result_ready = Signal(object, object)
+
+    def run(self) -> None:
+        try:
+            self.result_ready.emit(fetch_sovereignty(), None)
         except Exception as exc:
             self.result_ready.emit(None, str(exc))
 
@@ -208,8 +221,13 @@ class SystemItem(QGraphicsItem):
             details.append(f"Space type: {space_type}")
         if hops is not None:
             details.append(f"Gate jumps from Jita: {hops}")
-        self.setToolTip("\n".join(details))
+        self._details = details
+        self.set_sovereignty(None)
         self._label_side = (system.id % 8)
+
+    def set_sovereignty(self, claim: SovereigntyClaim | None) -> None:
+        holder = claim.display() if claim is not None else "Unknown"
+        self.setToolTip("\n".join([*self._details, f"Sovereignty: {holder}"]))
 
     def boundingRect(self) -> QRectF:
         return QRectF(-65, -27, 145, 53)
@@ -455,11 +473,14 @@ class MapWindow(QMainWindow):
         self._evescout_items: list[QGraphicsItem] = []
         self._replace_evescout_links(live_connections)
 
+        self._system_items: dict[int, list[SystemItem]] = {}
         for system_id, system in systems.items():
             if system_id not in space_ids:
                 continue
             distance = distances.get(system_id)
-            scene.addItem(SystemItem(system, positions[system_id], distance, system_id == center_id))
+            item = SystemItem(system, positions[system_id], distance, system_id == center_id)
+            scene.addItem(item)
+            self._system_items.setdefault(system_id, []).append(item)
 
         xs = [positions[key].x() for key in space_ids]
         ys = [positions[key].y() for key in space_ids]
@@ -572,6 +593,7 @@ class MapWindow(QMainWindow):
                     item = SystemItem(system, jpositions[system_id], None, False)
                     item._label_side = 4
                     jscene.addItem(item)
+                    self._system_items.setdefault(system_id, []).append(item)
             for source, destination, kind in edges:
                 if source in jspace_ids and destination in jspace_ids:
                     a, b = jpositions[source], jpositions[destination]
@@ -632,6 +654,10 @@ class MapWindow(QMainWindow):
         refresh_evescout_button.setText("Refresh EvE-Scout")
         refresh_evescout_button.setToolTip("Fetch the latest Thera and Turnur connections")
         toolbar.addWidget(refresh_evescout_button)
+        refresh_sovereignty_button = QToolButton()
+        refresh_sovereignty_button.setText("Refresh Sovereignty")
+        refresh_sovereignty_button.setToolTip("Fetch current system claims from CCP ESI")
+        toolbar.addWidget(refresh_sovereignty_button)
         toolbar.addSeparator()
         toolbar_spacer = QWidget()
         toolbar_spacer.setSizePolicy(
@@ -648,6 +674,9 @@ class MapWindow(QMainWindow):
         view.home()
         universe_button.clicked.connect(view.show_universe)
         refresh_evescout_button.clicked.connect(self._refresh_evescout)
+        refresh_sovereignty_button.clicked.connect(self._refresh_sovereignty)
+        self._refresh_sovereignty_button = refresh_sovereignty_button
+        self._sovereignty_thread: SovereigntyFetchThread | None = None
         self._refresh_evescout_button = refresh_evescout_button
         self._evescout_thread: EvEScoutFetchThread | None = None
         map_selector.currentTextChanged.connect(
@@ -657,6 +686,7 @@ class MapWindow(QMainWindow):
         self._zoom_combo = zoom_combo
         self._zoom_views = (view, jview)
         self._evescout_view = view
+        self._evescout_retrieved_at = datetime.now(timezone.utc) if not evescout_error else None
         zoom_combo.currentTextChanged.connect(self._set_zoom_all)
         about_button.clicked.connect(self._show_about)
 
@@ -672,6 +702,34 @@ class MapWindow(QMainWindow):
         if evescout_error:
             status.setToolTip(f"EvE-Scout connections unavailable: {evescout_error}")
         self.setStatusBar(status)
+        self._refresh_sovereignty()
+
+    def _refresh_sovereignty(self) -> None:
+        if self._sovereignty_thread is not None and self._sovereignty_thread.isRunning():
+            return
+        self._refresh_sovereignty_button.setEnabled(False)
+        self.statusBar().showMessage("Fetching sovereignty from CCP ESI…")
+        thread = SovereigntyFetchThread(self)
+        self._sovereignty_thread = thread
+        thread.result_ready.connect(self._on_sovereignty_ready)
+        thread.finished.connect(self._on_sovereignty_thread_finished)
+        thread.start()
+
+    def _on_sovereignty_ready(self, claims, error) -> None:
+        if error:
+            self.statusBar().showMessage(f"Sovereignty unavailable: {error}", 8000)
+            return
+        for system_id, items in self._system_items.items():
+            for item in items:
+                item.set_sovereignty(claims.get(system_id))
+        self.statusBar().showMessage(f"{self._status_base} | Sovereignty: {len(claims):,} systems updated")
+
+    def _on_sovereignty_thread_finished(self) -> None:
+        self._refresh_sovereignty_button.setEnabled(True)
+        thread = self._sovereignty_thread
+        self._sovereignty_thread = None
+        if thread is not None:
+            thread.deleteLater()
 
     def _replace_evescout_links(self, connections) -> int:
         for item in self._evescout_items:
@@ -759,6 +817,7 @@ class MapWindow(QMainWindow):
         if error:
             self.statusBar().showMessage(f"EvE-Scout refresh failed: {error}", 8000)
             return
+        connections, self._evescout_retrieved_at = connections
         shown = self._replace_evescout_links(connections)
         self.statusBar().showMessage(f"{self._status_base} | EvE-Scout: {shown} live connections")
 
@@ -817,8 +876,17 @@ class MapWindow(QMainWindow):
         layout.addSpacing(8)
         layout.addWidget(QLabel("Data sources"))
         sources = QLabel(
-            "EVE Online Static Data Export (SDE), including the enhanced JSONL dataset.\n\n"
-            "EvE-Scout / Signal Cartel: community-reported Thera and Turnur wormhole connections."
+            "EVE Online Static Data Export (SDE), including the enhanced JSONL dataset.\n"
+            "SDE build 3772124 (release 20261202T110648Z).\n\n"
+            "CCP ESI Sovereignty Systems: current alliance, faction, and unclaimed system claims.\n\n"
+            "EvE-Scout / Signal Cartel: community-reported Thera and Turnur wormhole connections.\n"
+            +
+            (
+                f"Retrieved: {self._evescout_retrieved_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} "
+                "(local time)"
+                if self._evescout_retrieved_at
+                else "EvE-Scout data retrieval time: unavailable."
+            )
         )
         sources.setWordWrap(True)
         layout.addWidget(sources)
