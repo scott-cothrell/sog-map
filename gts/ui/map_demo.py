@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 import sys
 from typing import Any, Iterable
@@ -24,12 +25,16 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QToolBar,
     QComboBox,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFormLayout,
+    QHBoxLayout,
     QLineEdit,
     QLabel,
     QSizePolicy,
     QToolButton,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -174,7 +179,50 @@ def load_universe(sde_dir: Path, center_name: str = "Jita", focus_jumps: int = 2
                 distances[neighbor_id] = distances[system_id] + 1
                 queue.append(neighbor_id)
     focus_ids = {system_id for system_id, distance in distances.items() if distance <= focus_jumps}
-    return systems, edges, center_id, distances, focus_ids
+    return systems, edges, center_id, distances, focus_ids, adjacency
+
+
+class RoutePlannerDialog(QDialog):
+    """Small gate-route form; the map window owns route calculation and display."""
+
+    def __init__(self, systems: dict[int, MapSystem], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Route Planner")
+        self.setMinimumWidth(380)
+        self._systems = systems
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.start = QLineEdit()
+        self.start.setPlaceholderText("e.g. Jita")
+        self.destination = QLineEdit()
+        self.destination.setPlaceholderText("e.g. Amarr")
+        self.waypoints = QLineEdit()
+        self.waypoints.setPlaceholderText("Comma-separated systems, optional")
+        self.avoids = QLineEdit()
+        self.avoids.setPlaceholderText("Comma-separated systems, optional")
+        form.addRow("Start system", self.start)
+        form.addRow("Destination", self.destination)
+        form.addRow("Waypoints", self.waypoints)
+        form.addRow("Systems to avoid", self.avoids)
+        layout.addLayout(form)
+        security_filters = QHBoxLayout()
+        self.avoid_high = QCheckBox("Avoid Hi-Sec")
+        self.avoid_low = QCheckBox("Avoid Low-Sec")
+        self.avoid_null = QCheckBox("Avoid Null-Sec")
+        for checkbox in (self.avoid_high, self.avoid_low, self.avoid_null):
+            security_filters.addWidget(checkbox)
+        layout.addLayout(security_filters)
+        buttons = QHBoxLayout()
+        self.find_button = QPushButton("Find Route")
+        self.clear_button = QPushButton("Clear Route")
+        buttons.addWidget(self.find_button)
+        buttons.addWidget(self.clear_button)
+        layout.addLayout(buttons)
+        self.summary = QLabel("Enter start and destination systems. Waypoints are visited in listed order.")
+        self.summary.setTextFormat(Qt.TextFormat.RichText)
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.destination.returnPressed.connect(self.find_button.click)
 
 
 def _security_color(security: float | None) -> QColor:
@@ -388,7 +436,9 @@ class MapWindow(QMainWindow):
         self.resize(1280, 820)
         self.setMinimumSize(720, 480)
 
-        systems, edges, center_id, distances, focus_ids = load_universe(sde_dir, focus_jumps=focus_jumps)
+        systems, edges, center_id, distances, focus_ids, adjacency = load_universe(sde_dir, focus_jumps=focus_jumps)
+        self._gate_adjacency = adjacency
+        self._route_items: list[QGraphicsItem] = []
         scene = QGraphicsScene(self)
         scene.setBackgroundBrush(QColor("#02080b"))
         center = systems[center_id]
@@ -640,6 +690,10 @@ class MapWindow(QMainWindow):
         map_selector.addItems(["EVE Space", "J-Space"])
         map_selector.setToolTip("Select which map to display")
         toolbar.addWidget(map_selector)
+        route_button = QToolButton()
+        route_button.setText("Route Planner")
+        route_button.setToolTip("Plan a stargate route between two systems")
+        toolbar.addWidget(route_button)
         search = QLineEdit()
         search.setPlaceholderText("System name")
         search.setClearButtonEnabled(True)
@@ -683,6 +737,9 @@ class MapWindow(QMainWindow):
             lambda selection: map_stack.setCurrentWidget(jview if selection == "J-Space" else view)
         )
         search.returnPressed.connect(lambda: self._find_system(search.text(), map_selector))
+        self._map_selector = map_selector
+        self._route_dialog = None
+        route_button.clicked.connect(self._show_route_planner)
         self._zoom_combo = zoom_combo
         self._zoom_views = (view, jview)
         self._evescout_view = view
@@ -865,6 +922,152 @@ class MapWindow(QMainWindow):
             view.centerOn(point)
         self.statusBar().showMessage(f"Centered on {self._search_systems[key].name}", 4000)
 
+    def _show_route_planner(self) -> None:
+        if self._route_dialog is None:
+            self._route_dialog = RoutePlannerDialog(self._search_systems, self)
+            self._route_dialog.find_button.clicked.connect(self._plan_route)
+            self._route_dialog.clear_button.clicked.connect(self._clear_route)
+        self._route_dialog.show()
+        self._route_dialog.raise_()
+        self._route_dialog.activateWindow()
+
+    def _clear_route(self) -> None:
+        for item in self._route_items:
+            scene = item.scene()
+            if scene is not None:
+                scene.removeItem(item)
+        self._route_items.clear()
+        if self._route_dialog is not None:
+            self._route_dialog.summary.setText("Route cleared. Enter start and destination systems.")
+
+    def _plan_route(self) -> None:
+        dialog = self._route_dialog
+        avoid_high, avoid_low, avoid_null = (
+            dialog.avoid_high.isChecked(), dialog.avoid_low.isChecked(), dialog.avoid_null.isChecked()
+        )
+        if avoid_high and avoid_low and avoid_null:
+            dialog.summary.setText("You can't get there from here: all security classes are excluded.")
+            return
+        start_name, end_name = dialog.start.text().strip(), dialog.destination.text().strip()
+        names = {system.name.casefold(): system_id for system_id, system in self._search_systems.items()}
+        start_id, end_id = names.get(start_name.casefold()), names.get(end_name.casefold())
+        waypoint_names = [name.strip() for name in dialog.waypoints.text().split(",") if name.strip()]
+        avoid_names = [name.strip() for name in dialog.avoids.text().split(",") if name.strip()]
+        waypoint_ids = [names.get(name.casefold()) for name in waypoint_names]
+        avoid_ids = {names.get(name.casefold()) for name in avoid_names}
+        if start_id is None or end_id is None:
+            missing = start_name if start_id is None else end_name
+            dialog.summary.setText(f"System not found: {missing}")
+            return
+        missing_waypoint = next((name for name, system_id in zip(waypoint_names, waypoint_ids) if system_id is None), None)
+        if missing_waypoint:
+            dialog.summary.setText(f"Waypoint system not found: {missing_waypoint}")
+            return
+        missing_avoid = next((name for name in avoid_names if names.get(name.casefold()) is None), None)
+        if missing_avoid:
+            dialog.summary.setText(f"System to avoid not found: {missing_avoid}")
+            return
+        avoid_ids.discard(None)
+        if any(system_id not in self._eve_ids for system_id in [start_id, end_id, *waypoint_ids]):
+            dialog.summary.setText("Stargate routes are available between EVE Space systems only.")
+            return
+        endpoints = [start_id, *waypoint_ids, end_id]
+        if any(system_id in avoid_ids for system_id in endpoints):
+            dialog.summary.setText("A start, destination, or waypoint is also listed as a system to avoid.")
+            return
+
+        def security_blocked(system_id: int) -> bool:
+            security = self._search_systems[system_id].security
+            if security is None:
+                return False
+            return (
+                (avoid_high and security >= 0.5)
+                or (avoid_low and 0.0 < security < 0.5)
+                or (avoid_null and security <= 0.0)
+            )
+
+        blocked_endpoint = next((system_id for system_id in endpoints if security_blocked(system_id)), None)
+        if blocked_endpoint is not None:
+            dialog.summary.setText(
+                "You can't get there from here. "
+                f"Blocking system on the shortest possible path: "
+                f"{escape(self._search_systems[blocked_endpoint].name)}."
+            )
+            return
+
+        def shortest_leg(leg_start: int, leg_end: int, apply_restrictions: bool) -> list[int] | None:
+            previous: dict[int, int | None] = {leg_start: None}
+            queue = deque([leg_start])
+            while queue and leg_end not in previous:
+                current = queue.popleft()
+                for neighbor in self._gate_adjacency.get(current, ()):
+                    if neighbor in previous or neighbor not in self._eve_ids:
+                        continue
+                    if apply_restrictions and (neighbor in avoid_ids or security_blocked(neighbor)):
+                        continue
+                    previous[neighbor] = current
+                    queue.append(neighbor)
+            if leg_end not in previous:
+                return None
+            leg_path = []
+            cursor = leg_end
+            while cursor is not None:
+                leg_path.append(cursor)
+                cursor = previous[cursor]
+            leg_path.reverse()
+            return leg_path
+
+        path = [start_id]
+        for leg_start, leg_end in zip(endpoints, endpoints[1:]):
+            leg_path = shortest_leg(leg_start, leg_end, True)
+            if leg_path is None:
+                unrestricted_path = shortest_leg(leg_start, leg_end, False)
+                blocker_id = next(
+                    (system_id for system_id in (unrestricted_path or [])
+                     if system_id in avoid_ids or security_blocked(system_id)),
+                    None,
+                )
+                blocker = (
+                    f" Blocking system on the shortest possible path: "
+                    f"{escape(self._search_systems[blocker_id].name)}."
+                    if blocker_id is not None
+                    else " No connecting stargate path exists."
+                )
+                dialog.summary.setText(
+                    "You can't get there from here."
+                    f"{blocker}"
+                )
+                return
+            path.extend(leg_path[1:])
+        self._clear_route()
+        pen = QPen(QColor("#ffffff"), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        pen.setCosmetic(True)
+        route_scene = self._evescout_scene
+        for source, destination in zip(path, path[1:]):
+            a, b = self._eve_positions[source], self._eve_positions[destination]
+            item = route_scene.addLine(a.x(), a.y(), b.x(), b.y(), pen)
+            item.setZValue(6)
+            self._route_items.append(item)
+        self._map_selector.setCurrentText("EVE Space")
+        self._zoom_views[0].centerOn(self._eve_positions[end_id])
+        route_names = []
+        for system_id in path:
+            system = self._search_systems[system_id]
+            name = escape(system.name)
+            security = system.security
+            if security is not None and security <= 0.0:
+                name = f'<span style="color:#e53935">{name}</span>'
+            elif security is not None and security < 0.5:
+                name = f'<span style="color:#f39c12">{name}</span>'
+            route_names.append(name)
+        route_text = " &rarr; ".join(route_names)
+        dialog.summary.setText(
+            f"{escape(self._search_systems[start_id].name)} &rarr; "
+            f"{escape(self._search_systems[end_id].name)}<br>"
+            f"{len(path) - 1} gate jumps &middot; {len(path)} systems<br>{route_text}"
+        )
+        self.statusBar().showMessage(f"Route: {len(path) - 1} jumps from {start_name} to {end_name}", 5000)
+
     def _show_about(self) -> None:
         dialog = QDialog(self)
         dialog.setWindowTitle(f"About {PROGRAM_NAME}")
@@ -907,7 +1110,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.focus_jumps < 1:
         parser.error("--focus-jumps must be at least 1")
-    sde_dir = args.sde_dir or Path(__file__).resolve().parents[1] / "eve-online-static-data-3772124-jsonl"
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    sde_dir = args.sde_dir or bundle_root / "eve-online-static-data-3772124-jsonl"
     if not (sde_dir / "mapSolarSystems.jsonl").exists():
         parser.error(f"mapSolarSystems.jsonl not found in {sde_dir}")
 

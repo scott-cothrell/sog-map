@@ -4,6 +4,8 @@
 /.python/
 /.python-embed.zip
 /.codex/
+/build/
+/dist/
 .idea/
 .run/
 __pycache__/
