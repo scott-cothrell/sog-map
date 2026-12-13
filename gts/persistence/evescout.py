@@ -25,7 +25,7 @@ def fetch_hub_connections(timeout: float = 5.0) -> list[HubConnection]:
     """Fetch currently completed Thera/Turnur exits from EvE-Scout."""
     request = Request(
         SIGNATURES_URL,
-        headers={"Accept": "application/json", "User-Agent": "SOG-System-Map/0.1"},
+        headers={"Accept": "application/json", "User-Agent": "SOG-System-Map/0.2"},
     )
     with urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))

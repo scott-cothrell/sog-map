@@ -1,0 +1,62 @@
+{
+  "format": "gts-jump-bridges-v1",
+  "source_url": "https://wiki.goonswarm.org/w/Alliance:Stargate",
+  "fetched_at_utc": "2026-11-21T00:36:51.730336+00:00",
+  "bridges": [
+    {
+      "from_system_id": 30000592,
+      "to_system_id": 30000791,
+      "from_system": "HPBE-D",
+      "to_system": "67Y-NR",
+      "online": true,
+      "owner": "CONDI",
+      "route": "Color",
+      "distance_ly": 3.61,
+      "friendly": true
+    },
+    {
+      "from_system_id": 30000439,
+      "to_system_id": 30000440,
+      "from_system": "OEG-K9",
+      "to_system": "0-W778",
+      "online": true,
+      "owner": "CONDI",
+      "route": "Color",
+      "distance_ly": 4.96,
+      "friendly": true
+    },
+    {
+      "from_system_id": 30003337,
+      "to_system_id": 30004526,
+      "from_system": "EN-VOD",
+      "to_system": "L3-XYO",
+      "online": true,
+      "owner": "CONDI",
+      "route": "Brown",
+      "distance_ly": 4.86,
+      "friendly": true
+    },
+    {
+      "from_system_id": 30000817,
+      "to_system_id": 30000750,
+      "from_system": "B-II34",
+      "to_system": "XQP-9C",
+      "online": true,
+      "owner": "CONDI",
+      "route": "Color",
+      "distance_ly": 4.17,
+      "friendly": true
+    },
+    {
+      "from_system_id": 30002454,
+      "to_system_id": 30002456,
+      "from_system": "0-GZX9",
+      "to_system": "4NGK-F",
+      "online": true,
+      "owner": "CONDI",
+      "route": "Yellow",
+      "distance_ly": 0.67,
+      "friendly": true
+    }
+  ]
+}

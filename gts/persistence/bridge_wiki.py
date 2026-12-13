@@ -1,4 +1,20 @@
-"""Fetch and normalize jump-bridge tables from the Goonswarm wiki."""
+"""
+Fetch and normalize jump-bridge tables from the Goonswarm wiki.
+This is a Goonswarm specific webpage scrape and you must be logged into
+and authenticated with the Goonswarm wiki before running this script.
+
+Run from the project folder with::
+
+    python -m gts.persistence.bridge_wiki
+
+This creates ``jump_bridges_wiki.json`` using the newest bundled SDE. Load the
+output into the map with::
+
+    python .\\gts\\ui\\map_demo.py --bridge-json .\\jump_bridges_wiki.json
+
+Use ``python -m gts.persistence.bridge_wiki --help`` to choose a different wiki
+URL, SDE directory, or output path.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +32,16 @@ from urllib.request import Request, urlopen
 
 
 DEFAULT_URL = "https://wiki.goonswarm.org/w/Alliance:Stargate"
-DEFAULT_SDE_DIR = Path(__file__).resolve().parents[1] / "eve-online-static-data-3421648-enhanced-jsonl"
+SDE_SYSTEMS_FILENAME = "mapSolarSystems.jsonl"
+
+
+def _default_sde_dir() -> Path:
+    data_root = Path(__file__).resolve().parents[1]
+    candidates = [
+        path for path in data_root.glob("eve-online-static-data-*-jsonl")
+        if (path / SDE_SYSTEMS_FILENAME).is_file()
+    ]
+    return max(candidates, key=lambda path: path.name) if candidates else data_root
 
 
 class _TableParser(HTMLParser):
@@ -72,14 +97,15 @@ class _TableParser(HTMLParser):
 
 
 def _system_names(sde_dir: Path) -> dict[str, tuple[int, str]]:
-    path = sde_dir / "mapSolarSystems.jsonl"
+    path = sde_dir / SDE_SYSTEMS_FILENAME
     names: dict[str, tuple[int, str]] = {}
     with path.open("r", encoding="utf-8") as source:
         for line in source:
             if not line.strip():
                 continue
             row = json.loads(line)
-            system_id = row.get("_key", row.get("id"))
+            # Current SDE JSONL uses named table keys; retain support for older bundles.
+            system_id = row.get("solarSystemID", row.get("_key", row.get("id")))
             name = row.get("name", "")
             if isinstance(name, dict):
                 name = name.get("en", "")
@@ -244,7 +270,10 @@ def load_bridge_file(path: Path) -> list[dict[str, Any]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Import jump bridges from a Goonswarm wiki table.")
     parser.add_argument("--url", default=DEFAULT_URL, help="Wiki page URL.")
-    parser.add_argument("--sde-dir", type=Path, default=DEFAULT_SDE_DIR, help="SDE JSONL directory.")
+    parser.add_argument(
+        "--sde-dir", type=Path, default=_default_sde_dir(),
+        help="SDE JSONL directory (defaults to the newest bundled JSONL dataset).",
+    )
     parser.add_argument("--output", type=Path, default=Path("jump_bridges_wiki.json"), help="Output JSON path.")
     args = parser.parse_args(argv)
     try:

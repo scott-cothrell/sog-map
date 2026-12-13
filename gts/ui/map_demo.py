@@ -9,9 +9,10 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 import sys
+import time
 from typing import Any, Iterable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,6 +36,8 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QToolButton,
     QPushButton,
+    QMenu,
+    QWidgetAction,
     QVBoxLayout,
     QWidget,
 )
@@ -42,10 +45,20 @@ from PySide6.QtWidgets import (
 from gts.persistence.bridge_wiki import load_bridge_file
 from gts.persistence.evescout import fetch_hub_connections
 from gts.persistence.pbuf import decode_dynamic_store, resolve_default_dynamic_store_path
-from gts.persistence.sovereignty import SovereigntyClaim, fetch_sovereignty
+from gts.persistence.sovereignty import (
+    SovereigntyClaim,
+    fetch_sovereignty,
+    holder_names_cache_ttl,
+    holder_names_expires_at,
+    sovereignty_claims_cache_ttl,
+    sovereignty_claims_expires_at,
+    sovereignty_fetch_errors,
+)
 
 PROGRAM_NAME = "SOG - Son of Garpa"
-PROGRAM_VERSION = "0.1"
+PROGRAM_VERSION = "0.2"
+UNIVERSE_CENTER_SYSTEM = "Jita"
+DEFAULT_FOCUS_JUMPS = 2
 
 
 class EvEScoutFetchThread(QThread):
@@ -60,13 +73,18 @@ class EvEScoutFetchThread(QThread):
 
 
 class SovereigntyFetchThread(QThread):
-    result_ready = Signal(object, object)
+    result_ready = Signal(object, object, object, object, object)
 
     def run(self) -> None:
         try:
-            self.result_ready.emit(fetch_sovereignty(), None)
+            claims = fetch_sovereignty()
+            claims_error, names_error = sovereignty_fetch_errors()
+            self.result_ready.emit(
+                claims, claims_error, names_error,
+                sovereignty_claims_cache_ttl(), holder_names_cache_ttl(),
+            )
         except Exception as exc:
-            self.result_ready.emit(None, str(exc))
+            self.result_ready.emit({}, str(exc), None, None, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +114,11 @@ def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
                 yield json.loads(line)
 
 
-def load_universe(sde_dir: Path, center_name: str = "Jita", focus_jumps: int = 2):
+def load_universe(
+    sde_dir: Path,
+    center_name: str = UNIVERSE_CENTER_SYSTEM,
+    focus_jumps: int = DEFAULT_FOCUS_JUMPS,
+):
     """Load compact coordinates and gate connections for the full SDE universe."""
 
     station_counts: dict[int, int] = {}
@@ -241,7 +263,10 @@ def _security_color(security: float | None) -> QColor:
 class SystemItem(QGraphicsItem):
     MARKER_RADIUS = 4.2
 
-    def __init__(self, system: MapSystem, position: QPointF, hops: int | None, is_center: bool):
+    def __init__(
+        self, system: MapSystem, position: QPointF, hops: int | None, is_center: bool,
+        center_name: str = UNIVERSE_CENTER_SYSTEM,
+    ):
         super().__init__()
         self.system = system
         self.hops = hops
@@ -268,7 +293,7 @@ class SystemItem(QGraphicsItem):
             )
             details.append(f"Space type: {space_type}")
         if hops is not None:
-            details.append(f"Gate jumps from Jita: {hops}")
+            details.append(f"Gate jumps from {center_name}: {hops}")
         self._details = details
         self.set_sovereignty(None)
         self._label_side = (system.id % 8)
@@ -430,13 +455,17 @@ class MapView(QGraphicsView):
 
 class MapWindow(QMainWindow):
     def __init__(self, sde_dir: Path, bridge_file: Path | None, bridge_json: Path | None,
-                 show_bridges: bool, focus_jumps: int):
+                 show_bridges: bool):
         super().__init__()
+        self._show_bridges = show_bridges
+        self._show_known_jbs = show_bridges
+        self._show_thera_whs = show_bridges
+        self._show_turnur_whs = show_bridges
         self.setWindowTitle("SOG System Map")
         self.resize(1280, 820)
         self.setMinimumSize(720, 480)
 
-        systems, edges, center_id, distances, focus_ids, adjacency = load_universe(sde_dir, focus_jumps=focus_jumps)
+        systems, edges, center_id, distances, focus_ids, adjacency = load_universe(sde_dir)
         self._gate_adjacency = adjacency
         self._route_items: list[QGraphicsItem] = []
         scene = QGraphicsScene(self)
@@ -462,7 +491,7 @@ class MapWindow(QMainWindow):
             system.region_id for system in systems.values()
             if system.name.startswith("J") and len(system.name) == 7 and system.name[1:].isdigit()
         }
-        # EVE Space is the gate-connected component containing Jita, plus the
+        # EVE Space is the gate-connected component containing the chosen center, plus the
         # Thera route-display node. Other disconnected systems stay in J-Space.
         space_ids = set(distances)
         thera_id = next((key for key, system in systems.items()
@@ -485,10 +514,9 @@ class MapWindow(QMainWindow):
             a, b = positions[source], positions[destination]
             scene.addLine(a.x(), a.y(), b.x(), b.y(), gate_pens[kind])
 
-        bridge_count = 0
-        if show_bridges and bridge_json is not None:
+        if bridge_json is not None:
             bridge_links = load_bridge_file(bridge_json)
-        elif show_bridges and bridge_file is not None and bridge_file.exists():
+        elif bridge_file is not None and bridge_file.exists():
             dynamic = decode_dynamic_store(bridge_file)
             bridge_links = [
                 {"from_system_id": bridge.from_system_id, "to_system_id": bridge.to_system_id, "online": bridge.online}
@@ -496,14 +524,12 @@ class MapWindow(QMainWindow):
             ]
         else:
             bridge_links = []
-        for bridge in bridge_links:
-            source_id = bridge.get("from_system_id")
-            destination_id = bridge.get("to_system_id")
-            if (not bridge.get("online", True) or source_id not in space_ids or destination_id not in space_ids):
-                continue
-            a, b = positions[source_id], positions[destination_id]
-            scene.addItem(CurvedLink(a, b, QColor("#56d640")))
-            bridge_count += 1
+        self._bridge_scene = scene
+        self._bridge_positions = positions
+        self._bridge_space_ids = space_ids
+        self._bridge_links_data = bridge_links
+        self._known_jb_items: list[QGraphicsItem] = []
+        bridge_count = self._render_known_jump_bridges()
 
         route_space_ids = set(distances)
         space_xs = [positions[key].x() for key in route_space_ids]
@@ -521,6 +547,7 @@ class MapWindow(QMainWindow):
         self._evescout_turnur_id = next((key for key, system in systems.items()
                                          if system.name.casefold() == "turnur"), None)
         self._evescout_items: list[QGraphicsItem] = []
+        self._evescout_connections = live_connections
         self._replace_evescout_links(live_connections)
 
         self._system_items: dict[int, list[SystemItem]] = {}
@@ -528,7 +555,7 @@ class MapWindow(QMainWindow):
             if system_id not in space_ids:
                 continue
             distance = distances.get(system_id)
-            item = SystemItem(system, positions[system_id], distance, system_id == center_id)
+            item = SystemItem(system, positions[system_id], distance, system_id == center_id, center.name)
             scene.addItem(item)
             self._system_items.setdefault(system_id, []).append(item)
 
@@ -708,10 +735,22 @@ class MapWindow(QMainWindow):
         refresh_evescout_button.setText("Refresh EvE-Scout")
         refresh_evescout_button.setToolTip("Fetch the latest Thera and Turnur connections")
         toolbar.addWidget(refresh_evescout_button)
-        refresh_sovereignty_button = QToolButton()
-        refresh_sovereignty_button.setText("Refresh Sovereignty")
-        refresh_sovereignty_button.setToolTip("Fetch current system claims from CCP ESI")
-        toolbar.addWidget(refresh_sovereignty_button)
+        config_button = QToolButton()
+        config_button.setText("Configuration")
+        config_button.setToolTip("Choose which special link types are displayed")
+        config_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        config_menu = QMenu(config_button)
+        self._known_jbs_checkbox = self._add_config_checkbox(
+            config_menu, "Known JBs", self._show_known_jbs
+        )
+        self._thera_whs_checkbox = self._add_config_checkbox(
+            config_menu, "Thera WHs", self._show_thera_whs
+        )
+        self._turnur_whs_checkbox = self._add_config_checkbox(
+            config_menu, "Turnur WHs", self._show_turnur_whs
+        )
+        config_button.setMenu(config_menu)
+        toolbar.addWidget(config_button)
         toolbar.addSeparator()
         toolbar_spacer = QWidget()
         toolbar_spacer.setSizePolicy(
@@ -728,9 +767,15 @@ class MapWindow(QMainWindow):
         view.home()
         universe_button.clicked.connect(view.show_universe)
         refresh_evescout_button.clicked.connect(self._refresh_evescout)
-        refresh_sovereignty_button.clicked.connect(self._refresh_sovereignty)
-        self._refresh_sovereignty_button = refresh_sovereignty_button
         self._sovereignty_thread: SovereigntyFetchThread | None = None
+        self._claims_retry_started_at: float | None = None
+        self._names_retry_started_at: float | None = None
+        self._sovereignty_claims_timer = QTimer(self)
+        self._sovereignty_claims_timer.setSingleShot(True)
+        self._sovereignty_claims_timer.timeout.connect(self._refresh_sovereignty)
+        self._holder_names_timer = QTimer(self)
+        self._holder_names_timer.setSingleShot(True)
+        self._holder_names_timer.timeout.connect(self._refresh_sovereignty)
         self._refresh_evescout_button = refresh_evescout_button
         self._evescout_thread: EvEScoutFetchThread | None = None
         map_selector.currentTextChanged.connect(
@@ -745,6 +790,9 @@ class MapWindow(QMainWindow):
         self._evescout_view = view
         self._evescout_retrieved_at = datetime.now(timezone.utc) if not evescout_error else None
         zoom_combo.currentTextChanged.connect(self._set_zoom_all)
+        self._known_jbs_checkbox.toggled.connect(self._config_visibility_changed)
+        self._thera_whs_checkbox.toggled.connect(self._config_visibility_changed)
+        self._turnur_whs_checkbox.toggled.connect(self._config_visibility_changed)
         about_button.clicked.connect(self._show_about)
 
         status = QStatusBar(self)
@@ -752,19 +800,62 @@ class MapWindow(QMainWindow):
             f"{region_names.get(center.region_id, 'Unknown')} | {len(systems):,} systems | "
             f"{len(edges):,} gate links | {bridge_count:,} jump bridges"
         )
+        special_link_status = f"EvE-Scout: {len(live_connections)} live connections"
+        if not show_bridges:
+            special_link_status += " (links hidden)"
         status.showMessage(
-            f"{self._status_base} | EvE-Scout: {len(live_connections)} live connections | "
-            f"Initial view: {len(focus_ids)} systems within {focus_jumps} jumps of Jita"
+            f"{self._status_base} | {special_link_status} | "
+            f"Initial view: {len(focus_ids)} systems within {DEFAULT_FOCUS_JUMPS} jumps of {center.name}"
         )
         if evescout_error:
             status.setToolTip(f"EvE-Scout connections unavailable: {evescout_error}")
         self.setStatusBar(status)
         self._refresh_sovereignty()
 
+    @staticmethod
+    def _add_config_checkbox(menu: QMenu, label: str, checked: bool) -> QCheckBox:
+        checkbox = QCheckBox(label)
+        checkbox.setChecked(checked)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(checkbox)
+        menu.addAction(action)
+        return checkbox
+
+    def _render_known_jump_bridges(self) -> int:
+        for item in self._known_jb_items:
+            self._bridge_scene.removeItem(item)
+        self._known_jb_items.clear()
+        if not self._show_known_jbs:
+            return 0
+        for bridge in self._bridge_links_data:
+            source_id = bridge.get("from_system_id")
+            destination_id = bridge.get("to_system_id")
+            if (not bridge.get("online", True) or source_id not in self._bridge_space_ids
+                    or destination_id not in self._bridge_space_ids):
+                continue
+            item = CurvedLink(
+                self._bridge_positions[source_id],
+                self._bridge_positions[destination_id],
+                QColor("#56d640"),
+            )
+            self._bridge_scene.addItem(item)
+            self._known_jb_items.append(item)
+        return len(self._known_jb_items)
+
+    def _config_visibility_changed(self) -> None:
+        self._show_known_jbs = self._known_jbs_checkbox.isChecked()
+        self._show_thera_whs = self._thera_whs_checkbox.isChecked()
+        self._show_turnur_whs = self._turnur_whs_checkbox.isChecked()
+        known_count = self._render_known_jump_bridges()
+        wormhole_count = self._replace_evescout_links(self._evescout_connections)
+        self.statusBar().showMessage(
+            f"Link display updated: {known_count} known JBs, {wormhole_count} Thera/Turnur WH links",
+            5000,
+        )
+
     def _refresh_sovereignty(self) -> None:
         if self._sovereignty_thread is not None and self._sovereignty_thread.isRunning():
             return
-        self._refresh_sovereignty_button.setEnabled(False)
         self.statusBar().showMessage("Fetching sovereignty from CCP ESI…")
         thread = SovereigntyFetchThread(self)
         self._sovereignty_thread = thread
@@ -772,17 +863,56 @@ class MapWindow(QMainWindow):
         thread.finished.connect(self._on_sovereignty_thread_finished)
         thread.start()
 
-    def _on_sovereignty_ready(self, claims, error) -> None:
-        if error:
-            self.statusBar().showMessage(f"Sovereignty unavailable: {error}", 8000)
-            return
+    def _on_sovereignty_ready(self, claims, claims_error, names_error, claims_ttl, names_ttl) -> None:
         for system_id, items in self._system_items.items():
             for item in items:
                 item.set_sovereignty(claims.get(system_id))
-        self.statusBar().showMessage(f"{self._status_base} | Sovereignty: {len(claims):,} systems updated")
+
+        if claims_error:
+            self._schedule_failed_retry(self._sovereignty_claims_timer, "claims")
+        else:
+            self._claims_retry_started_at = None
+            self._schedule_cache_refresh(self._sovereignty_claims_timer, claims_ttl)
+        if names_error:
+            self._schedule_failed_retry(self._holder_names_timer, "names")
+        else:
+            self._names_retry_started_at = None
+            self._schedule_cache_refresh(self._holder_names_timer, names_ttl)
+
+        if claims_error or names_error:
+            errors = []
+            if claims_error:
+                errors.append(f"claims: {claims_error}")
+            if names_error:
+                errors.append(f"holder names: {names_error}")
+            self.statusBar().showMessage(
+                f"ESI refresh failed; showing last successful data when available ({'; '.join(errors)})",
+                10000,
+            )
+        else:
+            self.statusBar().showMessage(f"{self._status_base} | Sovereignty: {len(claims):,} systems updated")
+
+    @staticmethod
+    def _schedule_cache_refresh(timer: QTimer, ttl: float | None) -> None:
+        if ttl is None:
+            timer.stop()
+        else:
+            timer.start(max(1, int(ttl * 1000)))
+
+    def _schedule_failed_retry(self, timer: QTimer, cache_name: str) -> None:
+        attr = "_claims_retry_started_at" if cache_name == "claims" else "_names_retry_started_at"
+        started_at = getattr(self, attr)
+        now = time.monotonic()
+        if started_at is None:
+            started_at = now
+            setattr(self, attr, started_at)
+        remaining = 10 * 60 - (now - started_at)
+        if remaining > 0:
+            timer.start(min(60_000, max(1, int(remaining * 1000))))
+        else:
+            timer.stop()
 
     def _on_sovereignty_thread_finished(self) -> None:
-        self._refresh_sovereignty_button.setEnabled(True)
         thread = self._sovereignty_thread
         self._sovereignty_thread = None
         if thread is not None:
@@ -799,6 +929,7 @@ class MapWindow(QMainWindow):
                 for connection in connections
                 if connection.destination_id in self._evescout_jspace_ids
                 and connection.hub.casefold() in {"thera", "turnur"}
+                and self._show_hub_links(connection.hub)
             },
             key=lambda system_id: self._evescout_systems[system_id].name.casefold(),
         )
@@ -824,9 +955,13 @@ class MapWindow(QMainWindow):
                     and destination_id not in self._evescout_jspace_ids):
                 continue
             if connection.hub.casefold() == "thera":
+                if not self._show_thera_whs:
+                    continue
                 source_id = self._evescout_thera_id
                 source_name = "Thera"
             elif connection.hub.casefold() == "turnur":
+                if not self._show_turnur_whs:
+                    continue
                 source_id = self._evescout_turnur_id
                 source_name = "Turnur"
             else:
@@ -870,13 +1005,23 @@ class MapWindow(QMainWindow):
         thread.finished.connect(self._on_evescout_thread_finished)
         thread.start()
 
+    def _show_hub_links(self, hub: str) -> bool:
+        if hub.casefold() == "thera":
+            return self._show_thera_whs
+        if hub.casefold() == "turnur":
+            return self._show_turnur_whs
+        return False
+
     def _on_evescout_refresh_finished(self, connections, error) -> None:
         if error:
             self.statusBar().showMessage(f"EvE-Scout refresh failed: {error}", 8000)
             return
         connections, self._evescout_retrieved_at = connections
+        self._evescout_connections = connections
         shown = self._replace_evescout_links(connections)
-        self.statusBar().showMessage(f"{self._status_base} | EvE-Scout: {shown} live connections")
+        self.statusBar().showMessage(
+            f"{self._status_base} | EvE-Scout: {shown} selected links displayed"
+        )
 
     def _on_evescout_thread_finished(self) -> None:
         self._refresh_evescout_button.setEnabled(True)
@@ -1073,15 +1218,36 @@ class MapWindow(QMainWindow):
         dialog.setWindowTitle(f"About {PROGRAM_NAME}")
         dialog.setMinimumWidth(460)
         layout = QVBoxLayout(dialog)
-        title = QLabel(f"<h2>{PROGRAM_NAME}</h2><p>Version {PROGRAM_VERSION}</p>")
+        title = QLabel(f"<h2>{PROGRAM_NAME}</h2><p>Version: {PROGRAM_VERSION}</p>")
         title.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(title)
         layout.addSpacing(8)
-        layout.addWidget(QLabel("Data sources"))
+
+        legal_notice = QLabel(
+            'SOG-Map is an independent, third-party utility for EVE Online players. It is not affiliated with, endorsed by, or sponsored by CCP hf. or Fenris Creations.<br><br>'
+            '&copy; 2014 CCP hf. All rights reserved. &quot;EVE&quot;, &quot;EVE Online&quot;, &quot;CCP&quot;, and all related logos and images are trademarks or registered trademarks of CCP hf.'
+        )
+        legal_notice.setWordWrap(True)
+        layout.addWidget(legal_notice)
+        layout.addSpacing(8)
+        layout.addWidget(QLabel("Data sources:"))
+        claims_expiry = sovereignty_claims_expires_at()
+        names_expiry = holder_names_expires_at()
+        claims_expiry_text = (
+            f"Sovereignty claims: {claims_expiry.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} (local time)"
+            if claims_expiry else "Sovereignty claims expiry: unavailable."
+        )
+        names_expiry_text = (
+            f"Holder names: {names_expiry.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} (local time)"
+            if names_expiry else "Holder names expiry: unavailable."
+        )
         sources = QLabel(
             "EVE Online Static Data Export (SDE), including the enhanced JSONL dataset.\n"
             "SDE build 3772124 (release 20261202T110648Z).\n\n"
-            "CCP ESI Sovereignty Systems: current alliance, faction, and unclaimed system claims.\n\n"
+            "CCP ESI Sovereignty Systems: current alliance, faction, and unclaimed system claims.\n"
+            "Effective local cache expiry (ESI Expires plus 3–5 minutes; 30 minutes after retrieval if absent):\n"
+            f"{claims_expiry_text}\n"
+            f"{names_expiry_text}\n\n"
             "EvE-Scout / Signal Cartel: community-reported Thera and Turnur wormhole connections.\n"
             +
             (
@@ -1101,15 +1267,17 @@ class MapWindow(QMainWindow):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Display the full EVE universe map, initially centered on Jita.")
+    parser = argparse.ArgumentParser(
+        description=f"Display the full EVE universe map, initially centered on {UNIVERSE_CENTER_SYSTEM}."
+    )
     parser.add_argument("--sde-dir", type=Path, default=None, help="SDE JSONL directory (defaults to the enhanced bundle).")
     parser.add_argument("--dynamic-pbuf", type=Path, default=resolve_default_dynamic_store_path())
     parser.add_argument("--bridge-json", type=Path, help="Use bridges from a wiki-import JSON file instead of the pbuf.")
-    parser.add_argument("--no-bridges", action="store_true", help="Hide jump bridges from the map.")
-    parser.add_argument("--focus-jumps", type=int, default=2, help="Gate-jump radius for the initial Jita view.")
+    parser.add_argument(
+        "--no-bridges", action="store_true",
+        help="Start with Known JBs, Thera WHs, and Turnur WHs unchecked.",
+    )
     args = parser.parse_args()
-    if args.focus_jumps < 1:
-        parser.error("--focus-jumps must be at least 1")
     bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
     sde_dir = args.sde_dir or bundle_root / "eve-online-static-data-3772124-jsonl"
     if not (sde_dir / "mapSolarSystems.jsonl").exists():
@@ -1117,7 +1285,7 @@ def main() -> int:
 
     app = QApplication(sys.argv[:1])
     try:
-        window = MapWindow(sde_dir, args.dynamic_pbuf, args.bridge_json, not args.no_bridges, args.focus_jumps)
+        window = MapWindow(sde_dir, args.dynamic_pbuf, args.bridge_json, not args.no_bridges)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         QMessageBox.critical(None, "Could not load map data", str(error))
         return 1
